@@ -1333,12 +1333,13 @@ pub(crate) async fn get_account_secret(
             out["show_hidden"] = json!(show_hidden);
             out["mkdir_perm"] = json!(mkdir_perm);
         }
-        Credential::Webdav { url, username, password, root_path } => {
+        Credential::Webdav { url, username, password, root_path, skip_tls_verify } => {
             out["driver"] = json!("webdav");
             out["url"] = json!(url);
             out["username"] = json!(username);
             out["password"] = json!(password);
             out["root_path"] = json!(root_path);
+            out["skip_tls_verify"] = json!(skip_tls_verify);
         }
         Credential::Pan123Share { share_key, share_pwd, access_token } => {
             out["driver"] = json!("123pan_share");
@@ -1906,8 +1907,9 @@ pub(crate) async fn proxy_stream(
     headers: &HeaderMap,
     disp: &str,
 ) -> Result<Response, (StatusCode, String)> {
+    let (ua, ip) = crate::compat::client_ua_ip(headers);
     let info = driver
-        .download(e)
+        .download_with_client(e, ua, ip)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("获取直链失败: {e}")))?;
 

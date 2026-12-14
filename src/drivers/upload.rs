@@ -6,7 +6,7 @@
 //!
 //! 断点续传进度（如百度）通过 `crate::config::Store::kv_set/kv_get` 持久化，重启不丢。
 
-use md5::Digest;
+use md5::{Digest, Md5};
 use sha2::Sha256;
 use sha1::Sha1;
 use std::path::PathBuf;
@@ -21,6 +21,7 @@ pub struct HashWant {
 }
 
 /// 落盘结果：临时文件路径 + 大小 + 各哈希（未请求的为 None）
+#[allow(dead_code)] // 哈希字段供秒传驱动接入时消费
 pub struct SpooledUpload {
     pub path: PathBuf,
     pub size: u64,
@@ -77,6 +78,7 @@ impl SpooledUpload {
     }
 
     /// 读取 [offset, offset+len) 分片内容
+    #[allow(dead_code)] // 分片上传基础设施，待 S3/KodBox 等驱动接入
     pub async fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         let mut f = tokio::fs::File::open(&self.path)
             .await
@@ -101,14 +103,15 @@ pub fn cleanup(path: &PathBuf) {
 /// 每片失败自动重试最多 3 次；任一片最终失败则整体返回 Err。
 ///
 /// f 是异步闭包（每片上传一次），返回 ()；分片内容由闭包内部按 (offset, len) 自行读取。
+#[allow(dead_code)] // 分片上传基础设施，待百度断点续传等驱动接入
 pub async fn upload_parts<F, Fut>(
     size: u64,
     part_size: u64,
     concurrency: usize,
-    mut f: F,
+    f: F,
 ) -> Result<(), String>
 where
-    F: FnMut(u64, u64, u64) -> Fut,
+    F: Fn(u64, u64, u64) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     if size == 0 {
@@ -124,7 +127,7 @@ where
         for &i in &idxs {
             let offset = i * part_size;
             let len = (size - offset).min(part_size);
-            batch.push(upload_one_part(i, offset, len, &mut f));
+            batch.push(upload_one_part(i, offset, len, &f));
         }
         let rs = futures_util::future::join_all(batch).await;
         results.extend(rs);
@@ -138,9 +141,10 @@ where
 }
 
 /// 单分片上传（带 3 次重试）
-async fn upload_one_part<F, Fut>(index: u64, offset: u64, len: u64, f: &mut F) -> Result<(), String>
+#[allow(dead_code)]
+async fn upload_one_part<F, Fut>(index: u64, offset: u64, len: u64, f: &F) -> Result<(), String>
 where
-    F: FnMut(u64, u64, u64) -> Fut,
+    F: Fn(u64, u64, u64) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let mut last_err = String::new();

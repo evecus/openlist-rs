@@ -62,7 +62,7 @@ impl Webdav {
         rb: reqwest::RequestBuilder,
         op: &str,
     ) -> Result<reqwest::Response, String> {
-        let mut req = rb
+        let req = rb
             .try_clone()
             .ok_or_else(|| format!("{op} 请求体不可重放"))?
             .basic_auth(&self.username, Some(&self.password));
@@ -430,7 +430,6 @@ impl Webdav {
     /// 第 3 步改进：先落临时文件，上传带 Content-Length（部分服务器拒绝 chunked）；
     /// Digest 服务器复用此前协商缓存的 Authorization（PUT 流不可重放，无法自动协商）。
     pub async fn put(&self, dst_dir_fid: &str, input: super::PutInput) -> Result<(), String> {
-        use tokio_util::io::ReaderStream;
         // 上传流落临时文件（拿真实大小 + 可重放性）
         let tmp_path = std::env::temp_dir().join(format!("openlist-rs-webdav-{}", uuid::Uuid::new_v4()));
         let spooled = super::upload::SpooledUpload::spool(
@@ -821,6 +820,7 @@ mod tests {
             "u".into(),
             "p".into(),
             "Via".into(),
+            false,
         );
         assert_eq!(d.root, "/dav/Via");
         assert_eq!(d.resolve_abs(""), "/dav/Via");
@@ -828,7 +828,7 @@ mod tests {
         assert_eq!(d.resolve_abs("/"), "/dav/Via");
         assert_eq!(d.resolve_abs("/sub/f.txt"), "/dav/Via/sub/f.txt");
         // url 不带路径 + root_path 为根
-        let d2 = Webdav::new("http://h:5244".into(), "u".into(), "p".into(), "/".into());
+        let d2 = Webdav::new("http://h:5244".into(), "u".into(), "p".into(), "/".into(), false);
         assert_eq!(d2.root, "/");
         assert_eq!(d2.resolve_abs("/x"), "/x");
     }
@@ -840,6 +840,7 @@ mod tests {
             "u".into(),
             "p".into(),
             "".into(),
+            false,
         );
         let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:multistatus xmlns:D="DAV:">
@@ -917,7 +918,7 @@ mod tests {
     #[test]
     fn test_encode_once() {
         // 未编码路径只编码一次：空格/中文/+ 不应出现 %25
-        let d = Webdav::new("http://h/dav".into(), "u".into(), "p".into(), "".into());
+        let d = Webdav::new("http://h/dav".into(), "u".into(), "p".into(), "".into(), false);
         let dst = join_vpath(&d.resolve_abs("/a b"), &format!("/{}", "中 +.txt"));
         let url = format!("{}{}", d.origin, encode_vpath(&dst));
         assert_eq!(url, "http://h/dav/a%20b/%E4%B8%AD%20%2B.txt");

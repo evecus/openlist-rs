@@ -461,7 +461,7 @@ impl Ilanzou {
         self.download_with_size(e)
             .await
             .map(|(mut info, size)| {
-                info.size = size;
+                info.size = size.unwrap_or(0);
                 info
             })
     }
@@ -650,16 +650,6 @@ impl Ilanzou {
         )
         .await?;
         Ok(())
-    }
-
-    pub async fn copy(
-        &self,
-        _parent_fid: &str,
-        _e: &Entry,
-        _dst_dir_fid: &str,
-    ) -> Result<(), String> {
-        // 对齐 Go 版：无服务端复制原语（Go 返回 NotImplement 交给框架复制任务）
-        Err("蓝奏云不支持复制操作（服务端无对应接口）".into())
     }
 
     pub async fn remove(&self, _parent_fid: &str, e: &Entry) -> Result<(), String> {

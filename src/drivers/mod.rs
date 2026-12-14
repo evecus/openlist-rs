@@ -44,13 +44,14 @@ pub mod ilanzou;
 pub mod upload;
 
 use crate::config::{Credential, Entry, Store};
+use futures_util::StreamExt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncRead;
 
 /// 直链信息：url + 抓取该直链所需请求头 + 是否需要代理
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct DownloadInfo {
     pub url: String,
     pub headers: Vec<(String, String)>,
@@ -59,6 +60,12 @@ pub struct DownloadInfo {
     /// 本机存储专用：非空时后端直接从磁盘流式读取（url 不使用）
     #[serde(skip)]
     pub local_path: Option<String>,
+    /// 文件大小（0 = 未知）：proxy 流响应带 Content-Length 用
+    pub size: u64,
+    /// 直链有效期（秒），0 = 未知
+    pub expire: u64,
+    /// 该直链是否允许 302 重定向给浏览器
+    pub allow_302: bool,
 }
 
 /// 上传输入：文件名 + 大小 + 内容流（对齐 Go 版 stream.FileStream 的最小集）
@@ -67,6 +74,35 @@ pub struct PutInput {
     pub size: u64,
     /// 上传内容流（/api/fs/put 原始 body 或 /api/fs/form 解出的文件流）
     pub reader: Pin<Box<dyn AsyncRead + Send>>,
+    /// 文件 md5（可选，秒传用；当前仅 API 层透传，驱动按需消费）
+    #[allow(dead_code)]
+    pub md5: Option<String>,
+    /// 文件 sha1（可选，秒传用）
+    pub sha1: Option<String>,
+    /// 文件 sha256（可选；当前仅 API 层透传，驱动按需消费）
+    #[allow(dead_code)]
+    pub sha256: Option<String>,
+    /// 修改时间（unix 秒，可选，保留原文件时间）
+    pub mod_time: Option<i64>,
+}
+
+impl PutInput {
+    /// 不带哈希/时间信息的普通上传输入
+    pub fn new(
+        name: String,
+        size: u64,
+        reader: Pin<Box<dyn AsyncRead + Send>>,
+    ) -> Self {
+        PutInput {
+            name,
+            size,
+            reader,
+            md5: None,
+            sha1: None,
+            sha256: None,
+            mod_time: None,
+        }
+    }
 }
 
 /// 包装 reader，把已读字节数累加到 progress（上传进度上报）
@@ -1516,6 +1552,7 @@ impl Driver {
     }
 
     /// 按路径取文件（对齐 Go Getter 接口）：路径相对存储根目录。
+    #[allow(dead_code)]
     /// 基于 fid 的驱动（夸克/阿里/115 等）不支持，返回 Err；
     /// 路径型驱动（fid 即路径）通用实现：列父目录匹配子项名。
     pub async fn get_by_path(&self, path: &str) -> Result<Entry, String> {
@@ -1595,10 +1632,10 @@ impl Driver {
     pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
         match self {
             Driver::Pan115(d) => d.offline_download(url, dst_dir_fid).await,
-            Driver::Pan115Open(d) => d.offline_download(url, dst_dir_fid).await,
+            Driver::Pan115Open(d) => d.offline_download_url(url, dst_dir_fid).await,
             Driver::Pan123(d) => d.offline_download(url, dst_dir_fid).await,
             Driver::Pan123Open(d) => d.offline_download(url, dst_dir_fid).await,
-            Driver::PikPak(d) => d.offline_download(url, dst_dir_fid).await,
+            Driver::PikPak(d) => d.offline_download_url(url, dst_dir_fid).await,
             Driver::Thunder(d) => d.offline_download(url, dst_dir_fid).await,
             _ => Err("当前存储不支持离线下载".into()),
         }
@@ -1608,10 +1645,10 @@ impl Driver {
     pub async fn offline_list(&self) -> Result<Vec<OfflineTask>, String> {
         match self {
             Driver::Pan115(d) => d.offline_list().await,
-            Driver::Pan115Open(d) => d.offline_list().await,
+            Driver::Pan115Open(d) => d.offline_task_list().await,
             Driver::Pan123(d) => d.offline_list().await,
             Driver::Pan123Open(d) => d.offline_list().await,
-            Driver::PikPak(d) => d.offline_list().await,
+            Driver::PikPak(d) => d.offline_task_list().await,
             Driver::Thunder(d) => d.offline_list().await,
             _ => Err("当前存储不支持离线下载".into()),
         }
@@ -1635,7 +1672,7 @@ impl Driver {
     /// 下载源文件到临时文件 -> 驱动 put 到目标目录
     pub async fn framework_copy(
         &self,
-        parent_fid: &str,
+        _parent_fid: &str,
         e: &Entry,
         dst_dir_fid: &str,
     ) -> Result<(), String> {
@@ -1669,17 +1706,14 @@ impl Driver {
             let mut f = tokio::fs::File::create(&tmp_path)
                 .await
                 .map_err(|err| format!("创建临时文件失败: {err}"))?;
-            futures_util::TryStreamExt::try_for_each(
-                resp.bytes_stream(),
-                |chunk| async {
-                    use tokio::io::AsyncWriteExt;
-                    f.write_all(&chunk)
-                        .await
-                        .map_err(|err| std::io::Error::other(err.to_string()))
-                },
-            )
-            .await
-            .map_err(|err| format!("下载源文件失败: {err}"))?;
+            // reqwest 字节流错误类型是 reqwest::Error，转成 io::Error 后用 StreamReader 接到 tokio copy
+            let stream = resp
+                .bytes_stream()
+                .map(|r| r.map_err(|err| std::io::Error::other(err.to_string())));
+            let mut reader = tokio_util::io::StreamReader::new(stream);
+            tokio::io::copy(&mut reader, &mut f)
+                .await
+                .map_err(|err| format!("下载源文件失败: {err}"))?;
             use tokio::io::AsyncWriteExt;
             f.flush()
                 .await
@@ -1694,7 +1728,7 @@ impl Driver {
             .map_err(|err| format!("打开临时文件失败: {err}"))?;
         let input = PutInput::new(e.name.clone(), size, Box::pin(file));
         let r = self.put(dst_dir_fid, input).await;
-        let _ = tokio::fs::remove_file(&tmp_path);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         r
     }
 }

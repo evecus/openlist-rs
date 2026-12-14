@@ -1523,47 +1523,6 @@ fn trunc(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{cal_part_size, file_ext, get_sub, iso_to_ms, proof_range};
-    use base64::Engine;
-
-    #[test]
-    fn test_iso_to_ms() {
-        // 2024-01-02T15:04:05.000Z = 1704207845000
-        assert_eq!(iso_to_ms("2024-01-02T15:04:05.000Z"), Some(1704207845000));
-        // 1970-01-01T00:00:00Z
-        assert_eq!(iso_to_ms("1970-01-01T00:00:00Z"), Some(0));
-        // +08:00 时区（23:04:05+08:00 = 15:04:05Z）
-        assert_eq!(
-            iso_to_ms("2024-01-02T23:04:05.000+08:00"),
-            Some(1704207845000)
-        );
-    }
-
-    #[test]
-    fn test_get_sub() {
-        // payload 含 base64url 专用字符时 STANDARD 解码会失败，需回落到 URL_SAFE_NO_PAD
-        let payload = r#"{"sub":"abc>>>???","exp":1}"#;
-        let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
-        let tok = format!("h.{url}.s");
-        assert_eq!(get_sub(&tok).unwrap(), "abc>>>???");
-        let std = base64::engine::general_purpose::STANDARD.encode(r#"{"sub":"x"}"#);
-        assert_eq!(get_sub(&format!("h.{std}.s")).unwrap(), "x");
-        assert!(get_sub("not-a-jwt").is_err());
-    }
-
-    #[test]
-    fn test_helpers() {
-        assert_eq!(cal_part_size(1), 20 * 1024 * 1024);
-        assert_eq!(file_ext("a.LIVP"), "livp");
-        assert_eq!(file_ext("noext"), "");
-        let (s, e) = proof_range("token", 5).unwrap();
-        assert!(s < 5 && e <= 5 && e > s);
-        assert_eq!(proof_range("token", 0).unwrap(), (0, 0));
-    }
-}
-
 // ---------- 定时刷新（Driver 统一接口）+ 自定义操作 ----------
 
 impl AliyundriveOpen {
@@ -1610,5 +1569,46 @@ impl AliyundriveOpen {
             }
             _ => Err(format!("不支持的自定义操作: {method}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cal_part_size, file_ext, get_sub, iso_to_ms, proof_range};
+    use base64::Engine;
+
+    #[test]
+    fn test_iso_to_ms() {
+        // 2024-01-02T15:04:05.000Z = 1704207845000
+        assert_eq!(iso_to_ms("2024-01-02T15:04:05.000Z"), Some(1704207845000));
+        // 1970-01-01T00:00:00Z
+        assert_eq!(iso_to_ms("1970-01-01T00:00:00Z"), Some(0));
+        // +08:00 时区（23:04:05+08:00 = 15:04:05Z）
+        assert_eq!(
+            iso_to_ms("2024-01-02T23:04:05.000+08:00"),
+            Some(1704207845000)
+        );
+    }
+
+    #[test]
+    fn test_get_sub() {
+        // payload 含 base64url 专用字符时 STANDARD 解码会失败，需回落到 URL_SAFE_NO_PAD
+        let payload = r#"{"sub":"abc>>>???","exp":1}"#;
+        let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+        let tok = format!("h.{url}.s");
+        assert_eq!(get_sub(&tok).unwrap(), "abc>>>???");
+        let std = base64::engine::general_purpose::STANDARD.encode(r#"{"sub":"x"}"#);
+        assert_eq!(get_sub(&format!("h.{std}.s")).unwrap(), "x");
+        assert!(get_sub("not-a-jwt").is_err());
+    }
+
+    #[test]
+    fn test_helpers() {
+        assert_eq!(cal_part_size(1), 20 * 1024 * 1024);
+        assert_eq!(file_ext("a.LIVP"), "livp");
+        assert_eq!(file_ext("noext"), "");
+        let (s, e) = proof_range("token", 5).unwrap();
+        assert!(s < 5 && e <= 5 && e > s);
+        assert_eq!(proof_range("token", 0).unwrap(), (0, 0));
     }
 }

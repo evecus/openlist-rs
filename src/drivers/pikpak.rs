@@ -1567,7 +1567,7 @@ fn truncate(s: &str, n: usize) -> String {
 
 impl PikPak {
     /// 添加离线任务：POST /drive/v1/files（upload_type=UPLOAD_TYPE_URL）
-    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+    pub async fn offline_download_url(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
         let body = json!({
             "kind": "drive#file",
             "name": "",
@@ -1586,7 +1586,7 @@ impl PikPak {
     }
 
     /// 离线任务列表：GET /drive/v1/tasks?type=offline
-    pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
+    pub async fn offline_task_list(&self) -> Result<Vec<super::OfflineTask>, String> {
         let url = format!(
             "{DRIVE_API}/drive/v1/tasks?type=offline&thumbnail_size=SIZE_SMALL&limit=100&page_token=&with=reference_resource"
         );

@@ -978,24 +978,15 @@ impl Store {
             return;
         };
         if let Ok(txn) = self.db.begin_write() {
-            if let Ok(mut table) = txn.open_table(KV_TABLE) {
-                if table.insert(key, blob.as_slice()).is_ok() {
-                    let _ = txn.commit();
+            {
+                if let Ok(mut table) = txn.open_table(KV_TABLE) {
+                    let _ = table.insert(key, blob.as_slice());
                 }
             }
+            let _ = txn.commit();
         }
     }
 
-    /// 删除 KV
-    pub fn kv_del(&self, key: &str) {
-        if let Ok(txn) = self.db.begin_write() {
-            if let Ok(mut table) = txn.open_table(KV_TABLE) {
-                if table.remove(key).is_ok() {
-                    let _ = txn.commit();
-                }
-            }
-        }
-    }
 }
 
 fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {

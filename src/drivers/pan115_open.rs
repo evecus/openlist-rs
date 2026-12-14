@@ -1516,17 +1516,17 @@ fn coerce_str(v: Option<&Value>) -> String {
     }
 }
 
-// ---------- 离线下载（Driver 统一接口） ----------
+// ---------- 离线下载（Driver 统一接口，内部复用前面的备用实现） ----------
 
 impl Pan115Open {
     /// 添加离线任务（单 URL）
-    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+    pub async fn offline_download_url(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
         self.offline_download(&[url.to_string()], dst_dir_fid).await?;
         Ok(())
     }
 
     /// 离线任务列表（第 1 页）
-    pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
+    pub async fn offline_task_list(&self) -> Result<Vec<super::OfflineTask>, String> {
         let data = self.offline_list(1).await?;
         let tasks = data
             .get("tasks")

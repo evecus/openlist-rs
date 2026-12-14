@@ -1278,54 +1278,6 @@ fn truncate_for_log(s: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_get_action() {
-        assert_eq!(
-            get_action("POST", "https://xluser-ssl.xunlei.com/v1/auth/signin/token"),
-            "POST:/v1/auth/signin/token"
-        );
-        assert_eq!(get_action("GET", "https://a.b/c/d?x=1"), "GET:/c/d");
-    }
-
-    #[test]
-    fn test_device_sign_format() {
-        let s = generate_device_sign("00000000000000000000000000000000", PACKAGE_NAME);
-        assert!(s.starts_with("div101."));
-    }
-
-    #[test]
-    fn test_sha256() {
-        // FIPS 180-4 标准向量
-        assert_eq!(
-            hex(&sha256(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            hex(&sha256(b"")),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[test]
-    fn test_hmac_sha256() {
-        // RFC 4231 test case 2
-        assert_eq!(
-            hex(&hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog")),
-            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
-        );
-    }
-
-    #[test]
-    fn test_s3_url_encode() {
-        assert_eq!(s3_url_encode("a/b c~_-.1", false), "a/b%20c~_-.1");
-        assert_eq!(s3_url_encode("a/b", true), "a%2Fb");
-    }
-}
-
 // ---------- 离线下载（对齐 Go 版 drivers/thunder XunLeiCommon OfflineDownload/OfflineList） ----------
 
 impl Thunder {
@@ -1406,5 +1358,53 @@ impl Thunder {
                 }
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_action() {
+        assert_eq!(
+            get_action("POST", "https://xluser-ssl.xunlei.com/v1/auth/signin/token"),
+            "POST:/v1/auth/signin/token"
+        );
+        assert_eq!(get_action("GET", "https://a.b/c/d?x=1"), "GET:/c/d");
+    }
+
+    #[test]
+    fn test_device_sign_format() {
+        let s = generate_device_sign("00000000000000000000000000000000", PACKAGE_NAME);
+        assert!(s.starts_with("div101."));
+    }
+
+    #[test]
+    fn test_sha256() {
+        // FIPS 180-4 标准向量
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn test_hmac_sha256() {
+        // RFC 4231 test case 2
+        assert_eq!(
+            hex(&hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog")),
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
+    }
+
+    #[test]
+    fn test_s3_url_encode() {
+        assert_eq!(s3_url_encode("a/b c~_-.1", false), "a/b%20c~_-.1");
+        assert_eq!(s3_url_encode("a/b", true), "a%2Fb");
     }
 }

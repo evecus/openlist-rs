@@ -550,6 +550,7 @@ fn is_hidden(name: &str, _meta: &std::fs::Metadata) -> bool {
 }
 
 /// 解析 `df -Pk` 输出 → (总容量, 已用) 字节
+#[cfg(unix)]
 fn parse_df(text: &str) -> Option<(u64, u64)> {
     // 跳过表头；设备名过长时可能折行，合并后按"三个数字 + 百分比"定位
     let line = text.lines().skip(1).collect::<Vec<_>>().join(" ");
@@ -626,6 +627,7 @@ mod tests {
         assert!(!is_sub_path(Path::new("/a/b"), Path::new("/a/bc")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_parse_df() {
         let s = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/sda1        100 40 60      40% /\n";

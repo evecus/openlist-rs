@@ -202,8 +202,8 @@ fn spawn_token_refresh(state: &AppState) {
         ali.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut p139 = tokio::time::interval(P139_INTERVAL);
         p139.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ali.tick(); // 首个 tick 立即返回，跳过（启动时不刷）
-        p139.tick();
+        ali.tick().await; // 首个 tick 立即返回，跳过（启动时不刷）
+        p139.tick().await;
         loop {
             tokio::select! {
                 _ = ali.tick() => refresh_accounts(&st, |kind| matches!(kind, "aliyundrive" | "aliyundrive_share" | "aliyundrive_open")).await,

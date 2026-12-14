@@ -2397,10 +2397,10 @@ impl Pan115 {
     pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
         // 115 web 离线列表接口（带 Cookie）
         let form = [
-            ("ct", "lixian".to_string()),
-            ("ac", "task_lists".to_string()),
-            ("page", "1".to_string()),
-            ("size", "50".to_string()),
+            ("ct".to_string(), "lixian".to_string()),
+            ("ac".to_string(), "task_lists".to_string()),
+            ("page".to_string(), "1".to_string()),
+            ("size".to_string(), "50".to_string()),
         ];
         let v = self
             .request(Method::GET, "https://115.com/web/lixian/", Some(&form), None)

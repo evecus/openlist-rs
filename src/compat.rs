@@ -62,6 +62,18 @@ fn obj_type(name: &str, is_dir: bool) -> i64 {
     T_UNKNOWN
 }
 
+/// 从请求头提取客户端 UA / IP（对齐 Go Context.ClientIP 的最小实现，仅取 X-Forwarded-For 首段）
+pub(crate) fn client_ua_ip(headers: &axum::http::HeaderMap) -> (Option<&str>, Option<&str>) {
+    let ua = headers.get(axum::http::header::USER_AGENT).and_then(|h| h.to_str().ok());
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    (ua, ip)
+}
+
 fn normalize_path(p: &str) -> String {
     let mut s = p.trim().to_string();
     if !s.starts_with('/') {
@@ -366,7 +378,10 @@ pub(crate) async fn compat_fs_get(
         // 关闭服务器代理：从驱动获取真实直链
         // 若驱动要求代理（如 115 直链与 UA 绑定），同样指向本服务 /p 路径
         match st.get_driver(&acc_id).await {
-            Ok(driver) => match driver.download(&entry).await {
+            Ok(driver) => match driver
+                .download_with_client(&entry, client_ua_ip(&headers).0, client_ua_ip(&headers).1)
+                .await
+            {
                 Ok(info) if info.proxy => {
                     // 驱动要求代理，降级为本服务代理路径
                     format!("{proto}://{host}/p{}", path_encode(&path))
@@ -433,7 +448,10 @@ async fn compat_file(
         }
     } else {
         // 直链模式：先取直链，若驱动要求代理（如 115 UA 绑定）则流式中转，否则 302 跳转
-        match driver.download(&entry).await {
+        match driver
+            .download_with_client(&entry, client_ua_ip(&headers).0, client_ua_ip(&headers).1)
+            .await
+        {
             Ok(info) if info.proxy => {
                 // 驱动要求代理（直链与请求 UA 绑定，浏览器无法直接访问）
                 match proxy_stream(&driver, &entry, &headers, disp).await {
@@ -769,10 +787,10 @@ async fn do_put(
         reader: Box::pin(super::drivers::ProgressReader::new(reader, progress)),
         // /api/fs/put|form 可选透传：X-File-Md5 / X-File-Sha1 / X-File-Sha256（秒传）、
         // X-File-Mod-Time（unix 秒，保留原文件时间）
-        md5: header_str_opt(&headers, "X-File-Md5"),
-        sha1: header_str_opt(&headers, "X-File-Sha1"),
-        sha256: header_str_opt(&headers, "X-File-Sha256"),
-        mod_time: header_str_opt(&headers, "X-File-Mod-Time")
+        md5: header_str_opt(headers, "X-File-Md5"),
+        sha1: header_str_opt(headers, "X-File-Sha1"),
+        sha256: header_str_opt(headers, "X-File-Sha256"),
+        mod_time: header_str_opt(headers, "X-File-Mod-Time")
             .and_then(|v| v.trim().parse::<i64>().ok()),
     };
     let r = driver.put(&dst_fid, input).await;
@@ -953,7 +971,7 @@ pub(crate) async fn compat_fs_space(
     Json(req): Json<CompatSpaceReq>,
 ) -> Response {
     let path = normalize_path(&req.path);
-    let seg = path.split('/').filter(|s| !s.is_empty()).next().unwrap_or("");
+    let seg = path.split('/').find(|s| !s.is_empty()).unwrap_or("");
     let accounts: Vec<Account> = st.store.data.lock().unwrap().accounts.clone();
     let Some(acc) = accounts.iter().find(|a| a.name == seg) else {
         return compat_err(format!("找不到网盘账号: {seg}"), 500);
@@ -1051,6 +1069,8 @@ pub(crate) struct CompatOfflineReq {
     path: String,
     #[serde(default)]
     urls: Vec<String>,
+    /// 对齐 Go tool 参数（pikpak/115 等），当前仅支持默认工具，保留字段做 API 兼容
+    #[allow(dead_code)]
     #[serde(default)]
     tool: Option<String>,
 }
@@ -1061,7 +1081,7 @@ pub(crate) async fn compat_offline_progress(
     axum::extract::Query(q): axum::extract::Query<CompatOfflineProgressQuery>,
 ) -> Response {
     let path = normalize_path(&q.path);
-    let seg = path.split('/').filter(|s| !s.is_empty()).next().unwrap_or("");
+    let seg = path.split('/').find(|s| !s.is_empty()).unwrap_or("");
     let accounts: Vec<Account> = st.store.data.lock().unwrap().accounts.clone();
     let Some(acc) = accounts.iter().find(|a| a.name == seg) else {
         return compat_err(format!("找不到网盘账号: {seg}"), 500);

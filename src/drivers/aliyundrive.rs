@@ -991,6 +991,15 @@ fn trunc(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+// ---------- 定时刷新（Driver 统一接口） ----------
+
+impl Aliyundrive {
+    /// 后台定时刷新入口（对齐 Go 定时器每 2 小时强制刷新一次）
+    pub async fn refresh_token_now(&self) -> Result<(), String> {
+        self.refresh().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ecc;
@@ -1043,14 +1052,5 @@ mod tests {
         let x = ecc::add(&c, &ecc::mul(&c, &u1, &c.g), &ecc::mul(&c, &u2, &q)).unwrap();
         assert_eq!(&x.x % &c.n, r);
         assert_eq!(hexbig("1"), BigUint::from(1u32));
-    }
-}
-
-// ---------- 定时刷新（Driver 统一接口） ----------
-
-impl Aliyundrive {
-    /// 后台定时刷新入口（对齐 Go 定时器每 2 小时强制刷新一次）
-    pub async fn refresh_token_now(&self) -> Result<(), String> {
-        self.refresh().await
     }
 }

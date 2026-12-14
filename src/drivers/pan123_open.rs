@@ -1063,35 +1063,6 @@ mod urlencoding {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_rfc3339() {
-        // 2025-03-23T07:48:37Z == 1742716117
-        assert_eq!(parse_rfc3339_unix("2025-03-23T15:48:37+08:00"), Some(1742716117));
-        assert_eq!(parse_rfc3339_unix("2025-03-23T07:48:37Z"), Some(1742716117));
-        assert_eq!(parse_rfc3339_unix("2025-03-23T07:48:37.123Z"), Some(1742716117));
-        assert_eq!(parse_rfc3339_unix("bad"), None);
-    }
-
-    #[test]
-    fn test_parse_cst() {
-        assert_eq!(
-            parse_cst_datetime_ms("2025-03-23 15:48:37"),
-            Some(1742716117 * 1000)
-        );
-    }
-
-    #[test]
-    fn test_percent_decode() {
-        assert_eq!(percent_decode("/a%20b/%E4%B8%AD.mp4"), "/a b/中.mp4");
-        assert_eq!(percent_decode("/x%2"), "/x%2");
-        assert_eq!(percent_decode("/x%41"), "/xA");
-    }
-}
-
 // ---------- 离线下载（对齐 Go 版 drivers/123_open util.go createOfflineDownloadTask/queryOfflineDownloadStatus） ----------
 
 impl Pan123Open {
@@ -1120,19 +1091,33 @@ impl Pan123Open {
         let _ = self;
         Ok(Vec::new())
     }
+}
 
-    /// 查询单个离线任务进度：GET /api/v1/offline/download/process?taskID=
-    pub async fn offline_process(&self, task_id: i64) -> Result<(f64, i64), String> {
-        let resp = self
-            .request(
-                Method::GET,
-                "/api/v1/offline/download/process",
-                Some(&[("taskID".to_string(), task_id.to_string())]),
-                None,
-            )
-            .await?;
-        let process = resp.pointer("/data/process").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let status = resp.pointer("/data/status").and_then(|v| v.as_i64()).unwrap_or(0);
-        Ok((process, status))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_rfc3339() {
+        // 2025-03-23T07:48:37Z == 1742716117
+        assert_eq!(parse_rfc3339_unix("2025-03-23T15:48:37+08:00"), Some(1742716117));
+        assert_eq!(parse_rfc3339_unix("2025-03-23T07:48:37Z"), Some(1742716117));
+        assert_eq!(parse_rfc3339_unix("2025-03-23T07:48:37.123Z"), Some(1742716117));
+        assert_eq!(parse_rfc3339_unix("bad"), None);
+    }
+
+    #[test]
+    fn test_parse_cst() {
+        assert_eq!(
+            parse_cst_datetime_ms("2025-03-23 15:48:37"),
+            Some(1742716117 * 1000)
+        );
+    }
+
+    #[test]
+    fn test_percent_decode() {
+        assert_eq!(percent_decode("/a%20b/%E4%B8%AD.mp4"), "/a b/中.mp4");
+        assert_eq!(percent_decode("/x%2"), "/x%2");
+        assert_eq!(percent_decode("/x%41"), "/xA");
     }
 }

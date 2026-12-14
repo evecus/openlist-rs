@@ -840,11 +840,6 @@ impl Weiyun {
         Ok(())
     }
 
-    /// 对齐 Copy（Go 版返回 errs.NotImplement）
-    pub async fn copy(&self, _parent_fid: &str, _e: &Entry, _dst_dir_fid: &str) -> Result<(), String> {
-        Err("微云不支持复制操作".into())
-    }
-
     /// 对齐 Remove：DiskDirFileBatchDeleteEx（cmd 2509，文件/目录同一接口）
     pub async fn remove(&self, parent_fid: &str, e: &Entry) -> Result<(), String> {
         let dir_key = self.dir_key_of(parent_fid).await?;
