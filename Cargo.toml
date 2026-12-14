@@ -40,6 +40,8 @@ redb = "2"
 aes-gcm = "0.10"
 # AES-ECB：蓝奏云/飞鸡盘接口签名用（AES-128-ECB + PKCS7，手写填充）
 aes = "0.8"
+# FTP GBK 编码转换（对齐 Go golang.org/x/text/encoding/simplifiedchinese）
+encoding_rs = "0.8"
 
 [profile.release]
 opt-level = 2

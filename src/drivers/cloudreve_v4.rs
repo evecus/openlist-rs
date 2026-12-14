@@ -485,6 +485,7 @@ impl CloudreveV4 {
             ],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

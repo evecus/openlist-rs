@@ -1551,6 +1551,7 @@ dependencies = [
  "axum",
  "base64",
  "clap",
+ "encoding_rs",
  "futures-util",
  "hex",
  "hmac",

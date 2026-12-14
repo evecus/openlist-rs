@@ -567,6 +567,7 @@ impl BaiduNetdisk {
             headers: vec![("User-Agent".into(), DOWNLOAD_UA.into())],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -595,6 +596,7 @@ impl BaiduNetdisk {
             headers: vec![("User-Agent".into(), self.opts.custom_crack_ua.clone())],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -629,6 +631,7 @@ impl BaiduNetdisk {
             headers: vec![("User-Agent".into(), self.opts.custom_crack_ua.clone())],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

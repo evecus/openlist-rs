@@ -168,6 +168,7 @@ impl Local {
             headers: vec![],
             proxy: true,
             local_path: Some(e.fid.clone()),
+            ..Default::default()
         })
     }
 

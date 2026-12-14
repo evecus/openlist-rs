@@ -393,6 +393,7 @@ impl QuarkOpen {
             headers: vec![("Cookie".to_string(), self.auth_cookie())],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

@@ -711,6 +711,7 @@ impl PikPak {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -1560,4 +1561,76 @@ fn truncate(s: &str, n: usize) -> String {
         end -= 1;
     }
     format!("{}…", &s[..end])
+}
+
+// ---------- 离线下载（对齐 Go 版 drivers/pikpak/driver.go OfflineDownload/OfflineList） ----------
+
+impl PikPak {
+    /// 添加离线任务：POST /drive/v1/files（upload_type=UPLOAD_TYPE_URL）
+    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+        let body = json!({
+            "kind": "drive#file",
+            "name": "",
+            "upload_type": "UPLOAD_TYPE_URL",
+            "url": { "url": url },
+            "parent_id": dst_dir_fid,
+            "folder_type": "",
+        });
+        let resp = self
+            .request("POST", &format!("{DRIVE_API}/drive/v1/files"), Some(body))
+            .await?;
+        // task 字段（params.phase 等）暂不深究，非空即成功
+        resp.get("task")
+            .ok_or_else(|| "离线提交失败: 无 task".to_string())?;
+        Ok(())
+    }
+
+    /// 离线任务列表：GET /drive/v1/tasks?type=offline
+    pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
+        let url = format!(
+            "{DRIVE_API}/drive/v1/tasks?type=offline&thumbnail_size=SIZE_SMALL&limit=100&page_token=&with=reference_resource"
+        );
+        let resp = self.request("GET", &url, None).await?;
+        let tasks = resp
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(tasks
+            .iter()
+            .map(|t| {
+                let phase = t.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                super::OfflineTask {
+                    task_id: t
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    name: t
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    size: t
+                        .get("file_size")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0),
+                    progress: t.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    status: match phase {
+                        "PHASE_TYPE_COMPLETE" => "succeeded",
+                        "PHASE_TYPE_ERROR" => "failed",
+                        "PHASE_TYPE_RUNNING" => "working",
+                        _ => "pending",
+                    }
+                    .to_string(),
+                    message: t
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                }
+            })
+            .collect())
+    }
 }

@@ -492,6 +492,7 @@ impl OnedriveApp {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 

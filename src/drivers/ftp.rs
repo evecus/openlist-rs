@@ -184,6 +184,7 @@ impl Ftp {
             headers: vec![],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

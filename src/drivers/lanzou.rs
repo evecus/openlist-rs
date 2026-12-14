@@ -753,6 +753,7 @@ impl Lanzou {
             headers: vec![("User-Agent".into(), DEFAULT_UA.into())],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

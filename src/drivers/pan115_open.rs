@@ -478,6 +478,7 @@ impl Pan115Open {
             headers: vec![("User-Agent".into(), self.ua.clone())],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -1512,5 +1513,61 @@ fn coerce_str(v: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
+    }
+}
+
+// ---------- 离线下载（Driver 统一接口） ----------
+
+impl Pan115Open {
+    /// 添加离线任务（单 URL）
+    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+        self.offline_download(&[url.to_string()], dst_dir_fid).await?;
+        Ok(())
+    }
+
+    /// 离线任务列表（第 1 页）
+    pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
+        let data = self.offline_list(1).await?;
+        let tasks = data
+            .get("tasks")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(tasks
+            .iter()
+            .map(|t| {
+                let status = t
+                    .get("status")
+                    .and_then(|s| s.as_i64())
+                    .unwrap_or(-1);
+                super::OfflineTask {
+                    task_id: t
+                        .get("info_hash")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    name: t
+                        .get("name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    size: t.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                    progress: t
+                        .get("progress")
+                        .and_then(|s| s.as_str())
+                        .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
+                        .or_else(|| t.get("progress").and_then(|s| s.as_f64()))
+                        .unwrap_or(0.0),
+                    status: match status {
+                        2 => "succeeded",
+                        -1 | 4 | 11 => "failed",
+                        0 | 1 => "working",
+                        _ => "pending",
+                    }
+                    .to_string(),
+                    message: String::new(),
+                }
+            })
+            .collect())
     }
 }

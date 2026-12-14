@@ -24,6 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 const FILE_API_URL: &str = "https://api-pan.xunlei.com/drive/v1/files";
+const TASK_LIST_URL: &str = "https://api-pan.xunlei.com/drive/v1/tasks";
 const XLUSER_API_URL: &str = "https://xluser-ssl.xunlei.com/v1";
 const XLUSER_API_BASE_URL: &str = "https://xluser-ssl.xunlei.com";
 
@@ -646,6 +647,7 @@ impl Thunder {
             headers: vec![("User-Agent".into(), DOWNLOAD_USER_AGENT.into())],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -1321,5 +1323,88 @@ mod tests {
     fn test_s3_url_encode() {
         assert_eq!(s3_url_encode("a/b c~_-.1", false), "a/b%20c~_-.1");
         assert_eq!(s3_url_encode("a/b", true), "a%2Fb");
+    }
+}
+
+// ---------- 离线下载（对齐 Go 版 drivers/thunder XunLeiCommon OfflineDownload/OfflineList） ----------
+
+impl Thunder {
+    /// 添加离线任务：POST /drive/v1/files（upload_type=UPLOAD_TYPE_URL, space 空 = 个人空间）
+    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+        let body = json!({
+            "kind": "file",
+            "name": "",
+            "parent_id": dst_dir_fid,
+            "upload_type": "UPLOAD_TYPE_URL",
+            "space": "",
+            "url": { "url": url },
+        });
+        let resp = self
+            .request(
+                Method::POST,
+                FILE_API_URL,
+                None,
+                Some(body),
+                true,
+                false,
+            )
+            .await?;
+        resp.get("task")
+            .ok_or_else(|| "离线提交失败: 无 task".to_string())?;
+        Ok(())
+    }
+
+    /// 离线任务列表：GET /drive/v1/tasks?type=offline
+    pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
+        let query = vec![
+            ("type".into(), "offline".into()),
+            ("limit".into(), "100".into()),
+            ("page_token".into(), String::new()),
+            ("space".into(), String::new()),
+        ];
+        let resp = self
+            .request(Method::GET, TASK_LIST_URL, Some(&query), None, true, false)
+            .await?;
+        let tasks = resp
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(tasks
+            .iter()
+            .map(|t| {
+                let phase = t.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                super::OfflineTask {
+                    task_id: t
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    name: t
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    size: t
+                        .get("file_size")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0),
+                    progress: t.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    status: match phase {
+                        "PHASE_TYPE_COMPLETE" => "succeeded",
+                        "PHASE_TYPE_ERROR" => "failed",
+                        "PHASE_TYPE_RUNNING" => "working",
+                        _ => "pending",
+                    }
+                    .to_string(),
+                    message: t
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                }
+            })
+            .collect())
     }
 }

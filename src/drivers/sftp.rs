@@ -347,6 +347,7 @@ impl Sftp {
             headers: vec![],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

@@ -163,6 +163,7 @@ impl Virtual {
             headers: vec![],
             proxy: true,
             local_path: Some(path),
+            ..Default::default()
         })
     }
 

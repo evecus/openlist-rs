@@ -374,6 +374,7 @@ impl GooglePhoto {
             headers: vec![],
             proxy: true, // Google Photos baseUrl 常需代理
             local_path: None,
+            ..Default::default()
         })
     }
 

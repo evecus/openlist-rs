@@ -374,6 +374,7 @@ impl Pan123 {
                 headers: vec![("Referer".into(), scheme_host)],
                 proxy: false,
             local_path: None,
+                ..Default::default()
             })
         } else {
             Err(format!("123 直链格式异常: {download_url}"))
@@ -774,4 +775,145 @@ fn rfc3339_utc(ms: i64) -> String {
         rem % 3600 / 60,
         rem % 60
     )
+}
+
+// ---------- 离线下载（对齐 Go 版 drivers/123/util.go OfflineDownload/OfflineList） ----------
+
+impl Pan123 {
+    /// 离线任务列表状态码 -> 描述（对齐 Go offlineTaskStatusNames）
+    fn offline_status_desc(status: i64) -> &'static str {
+        match status {
+            0 | 1 => "pending",
+            2 => "running",
+            3 => "finished",
+            4 => "failed",
+            _ => "unknown",
+        }
+    }
+
+    /// 添加离线任务：resolve -> submit（对齐 Go 两步流程）
+    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+        // 1. resolve
+        let resolve = self
+            .request(
+                Method::POST,
+                "/v2/offline_download/task/resolve",
+                None,
+                Some(json!({ "urls": url })),
+                false,
+            )
+            .await?;
+        let list = resolve
+            .pointer("/data/list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let first = list
+            .first()
+            .ok_or_else(|| "离线解析失败: 空响应".to_string())?;
+        if first.get("result").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
+            let msg = first
+                .get("err_msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("offline resolve failed");
+            return Err(format!("离线解析失败: {msg}"));
+        }
+        let resource_id = first
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .filter(|&v| v != 0)
+            .ok_or_else(|| "离线解析失败: 空 resource id".to_string())?;
+        let select_file_ids: Vec<i64> = first
+            .get("files")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| f.get("id").and_then(|v| v.as_i64()))
+                    .filter(|&id| id > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if select_file_ids.is_empty() {
+            return Err("离线解析失败: 空文件列表".into());
+        }
+        let upload_dir: i64 = dst_dir_fid
+            .parse()
+            .map_err(|_| format!("无效的目标目录 id: {dst_dir_fid}"))?;
+        // 2. submit
+        let submit = self
+            .request(
+                Method::POST,
+                "/v2/offline_download/task/submit",
+                None,
+                Some(json!({
+                    "resource_list": [{
+                        "resource_id": resource_id,
+                        "select_file_id": select_file_ids,
+                    }],
+                    "upload_dir": upload_dir,
+                })),
+                false,
+            )
+            .await?;
+        let tasks = submit
+            .pointer("/data/task_list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let t = tasks
+            .first()
+            .ok_or_else(|| "离线提交失败: 空任务列表".to_string())?;
+        if t.get("result").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
+            return Err("离线提交失败".into());
+        }
+        if t.get("task_id").and_then(|v| v.as_i64()).unwrap_or(0) == 0 {
+            return Err("离线提交失败: 空任务 id".into());
+        }
+        Ok(())
+    }
+
+    /// 离线任务列表（对齐 Go /offline_download/task/list）
+    pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
+        let resp = self
+            .request(
+                Method::POST,
+                "/offline_download/task/list",
+                None,
+                Some(json!({ "limit": 100, "status": 0 })),
+                false,
+            )
+            .await?;
+        let list = resp
+            .pointer("/data/list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(list
+            .iter()
+            .map(|t| super::OfflineTask {
+                task_id: t
+                    .get("task_id")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .to_string(),
+                name: t
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                size: t.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                progress: t.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                status: match t.get("status").and_then(|v| v.as_i64()).unwrap_or(-1) {
+                    3 => "succeeded".into(),
+                    4 => "failed".into(),
+                    2 => "working".into(),
+                    _ => "pending".into(),
+                },
+                message: Self::offline_status_desc(
+                    t.get("status").and_then(|v| v.as_i64()).unwrap_or(-1),
+                )
+                .to_string(),
+            })
+            .collect())
+    }
 }

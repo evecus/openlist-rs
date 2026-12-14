@@ -371,6 +371,7 @@ impl Pan115Share {
             headers: vec![("User-Agent".into(), ua)],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

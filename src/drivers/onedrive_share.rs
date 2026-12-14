@@ -513,6 +513,7 @@ impl OnedriveShare {
                 headers: vec![],
                 proxy: false,
                 local_path: None,
+                ..Default::default()
             });
         }
         Ok(DownloadInfo {
@@ -520,6 +521,7 @@ impl OnedriveShare {
             headers: headers.to_pairs(),
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

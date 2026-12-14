@@ -388,6 +388,7 @@ impl QuarkOrUC {
             ],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -422,6 +423,7 @@ impl QuarkOrUC {
                     headers: vec![],
                     proxy: false,
                     local_path: None,
+                    ..Default::default()
                 });
             }
         }

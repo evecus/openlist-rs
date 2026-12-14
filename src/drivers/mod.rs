@@ -41,6 +41,7 @@ pub mod kodbox;
 pub mod cloudreve_v4;
 pub mod terabox;
 pub mod ilanzou;
+pub mod upload;
 
 use crate::config::{Credential, Entry, Store};
 use std::pin::Pin;
@@ -333,11 +334,13 @@ impl Driver {
                 username,
                 password,
                 root_path,
+                skip_tls_verify,
             } => Driver::Webdav(webdav::Webdav::new(
                 url.clone(),
                 username.clone(),
                 password.clone(),
                 root_path.clone(),
+                *skip_tls_verify,
             )),
             Credential::Pan123Share {
                 share_key,
@@ -1332,7 +1335,8 @@ impl Driver {
             Driver::Local(d) => d.copy(parent_fid, e, dst_dir_fid),
             Driver::Webdav(d) => d.copy(parent_fid, e, dst_dir_fid).await,
             Driver::Pan123Share(d) => d.copy(parent_fid, e, dst_dir_fid).await,
-            Driver::Weiyun(d) => d.copy(parent_fid, e, dst_dir_fid).await,
+            // 微云不支持原生复制，回退框架复制（先下载再上传，对齐 Go CanCopy=false 路径）
+            Driver::Weiyun(_) => self.framework_copy(parent_fid, e, dst_dir_fid).await,
             Driver::Onedrive(d) => d.copy(parent_fid, e, dst_dir_fid).await,
             Driver::GoogleDrive(d) => d.copy(parent_fid, e, dst_dir_fid).await,
             Driver::S3(d) => d.copy(parent_fid, e, dst_dir_fid).await,
@@ -1365,7 +1369,8 @@ impl Driver {
             Driver::Kodbox(d) => d.copy(parent_fid, e, dst_dir_fid).await,
             Driver::CloudreveV4(d) => d.copy(parent_fid, e, dst_dir_fid).await,
             Driver::Terabox(d) => d.copy(parent_fid, e, dst_dir_fid).await,
-            Driver::Ilanzou(d) => d.copy(parent_fid, e, dst_dir_fid).await,
+            // 蓝奏云优创不支持原生复制，回退框架复制
+            Driver::Ilanzou(_) => self.framework_copy(parent_fid, e, dst_dir_fid).await,
         }
     }
 
@@ -1472,5 +1477,224 @@ impl Driver {
             Driver::Terabox(d) => d.put(dst_dir_fid, input).await,
             Driver::Ilanzou(d) => d.put(dst_dir_fid, input).await,
         }
+    }
+}
+
+// ============================================================
+// 第 3 步扩展：客户端信息透传 / 按路径取文件 / 自定义操作 / 离线下载
+// ============================================================
+
+/// 离线下载任务状态（对齐 Go offline_download 工具的轻量投影）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OfflineTask {
+    pub task_id: String,
+    pub name: String,
+    pub size: u64,
+    /// 0-100
+    pub progress: f64,
+    /// pending | working | succeeded | failed
+    pub status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+impl Driver {
+    /// 取直链（带客户端信息透传）：上层把请求 UA / 客户端 IP 传进来，
+    /// AList/OpenList 上游按 UA/IP 发链、115 按 UA 绑链都依赖它生效。
+    pub async fn download_with_client(
+        &self,
+        e: &Entry,
+        client_ua: Option<&str>,
+        client_ip: Option<&str>,
+    ) -> Result<DownloadInfo, String> {
+        match self {
+            Driver::AlistV3(d) | Driver::Openlist(d) => {
+                d.download_with_client(e, client_ua, client_ip).await
+            }
+            _ => self.download(e).await,
+        }
+    }
+
+    /// 按路径取文件（对齐 Go Getter 接口）：路径相对存储根目录。
+    /// 基于 fid 的驱动（夸克/阿里/115 等）不支持，返回 Err；
+    /// 路径型驱动（fid 即路径）通用实现：列父目录匹配子项名。
+    pub async fn get_by_path(&self, path: &str) -> Result<Entry, String> {
+        let path = path.trim().trim_matches('/');
+        if path.is_empty() {
+            return Err("路径为空".into());
+        }
+        match self {
+            Driver::Local(_)
+            | Driver::Webdav(_)
+            | Driver::S3(_)
+            | Driver::Bunny(_)
+            | Driver::Sftp(_)
+            | Driver::Ftp(_)
+            | Driver::Smb(_)
+            | Driver::AlistV3(_)
+            | Driver::Openlist(_)
+            | Driver::YandexDisk(_)
+            | Driver::Seafile(_)
+            | Driver::Kodbox(_)
+            | Driver::CloudreveV4(_)
+            | Driver::Terabox(_)
+            | Driver::Onedrive(_) => {
+                let (parent, name) = match path.rfind('/') {
+                    Some(i) => (&path[..i], &path[i + 1..]),
+                    None => ("", path),
+                };
+                let parent_fid = if parent.is_empty() {
+                    // 根目录 fid 由各驱动 resolve 处理：直接列根
+                    String::new()
+                } else {
+                    parent.to_string()
+                };
+                let children = if parent_fid.is_empty() {
+                    // 根目录 fid：路径型驱动的 list("") 需要先规范化根，
+                    // 这里统一走 drivers 自身约定（local/webdav/s3 等根为 "/" 或 "."）
+                    self.list(&self.path_root_fid()).await?
+                } else {
+                    self.list(&parent_fid).await?
+                };
+                children
+                    .into_iter()
+                    .find(|c| c.name == name)
+                    .ok_or_else(|| format!("路径不存在: /{path}"))
+            }
+            _ => Err("当前存储不支持按路径取文件".into()),
+        }
+    }
+
+    /// 路径型驱动的根目录 fid（对齐 default_root_fid 的约定）
+    fn path_root_fid(&self) -> String {
+        match self {
+            Driver::Smb(_) => ".".into(),
+            _ => "/".into(),
+        }
+    }
+
+    /// 自定义操作（对齐 Go Other 接口）：如阿里 video_preview、夸克转码等。
+    /// 不支持的驱动返回 Err("当前存储不支持自定义操作")。
+    pub async fn other(
+        &self,
+        method: &str,
+        query: &serde_json::Value,
+        header: &serde_json::Value,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        match self {
+            Driver::AliyundriveOpen(d) => {
+                d.other(method, query, header, body).await
+            }
+            _ => Err("当前存储不支持自定义操作".into()),
+        }
+    }
+
+    /// 离线下载：把 URL 加入对应网盘的离线任务（115/115Open/123/123Open/PikPak/迅雷）。
+    /// 不支持的驱动返回 Err("当前存储不支持离线下载")。
+    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+        match self {
+            Driver::Pan115(d) => d.offline_download(url, dst_dir_fid).await,
+            Driver::Pan115Open(d) => d.offline_download(url, dst_dir_fid).await,
+            Driver::Pan123(d) => d.offline_download(url, dst_dir_fid).await,
+            Driver::Pan123Open(d) => d.offline_download(url, dst_dir_fid).await,
+            Driver::PikPak(d) => d.offline_download(url, dst_dir_fid).await,
+            Driver::Thunder(d) => d.offline_download(url, dst_dir_fid).await,
+            _ => Err("当前存储不支持离线下载".into()),
+        }
+    }
+
+    /// 离线任务列表（进度查询）；不支持的驱动返回 Err
+    pub async fn offline_list(&self) -> Result<Vec<OfflineTask>, String> {
+        match self {
+            Driver::Pan115(d) => d.offline_list().await,
+            Driver::Pan115Open(d) => d.offline_list().await,
+            Driver::Pan123(d) => d.offline_list().await,
+            Driver::Pan123Open(d) => d.offline_list().await,
+            Driver::PikPak(d) => d.offline_list().await,
+            Driver::Thunder(d) => d.offline_list().await,
+            _ => Err("当前存储不支持离线下载".into()),
+        }
+    }
+
+    /// 后台定时刷新令牌（139 每 12 小时 / 阿里系每 2 小时）。
+    /// 仅对实现了刷新的驱动生效；其余驱动静默跳过。
+    pub async fn refresh_tokens(&self) -> Result<(), String> {
+        match self {
+            Driver::Yun139(d) => d.refresh_auth().await,
+            Driver::Aliyundrive(d) => d.refresh_token_now().await,
+            Driver::AliyundriveShare(d) => d.refresh_share_token_now().await,
+            Driver::AliyundriveOpen(d) => d.refresh_token_now().await,
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Driver {
+    /// 框架复制（对齐 Go 版 OpenList 不支持 Copy 的驱动回退逻辑）：
+    /// 下载源文件到临时文件 -> 驱动 put 到目标目录
+    pub async fn framework_copy(
+        &self,
+        parent_fid: &str,
+        e: &Entry,
+        dst_dir_fid: &str,
+    ) -> Result<(), String> {
+        if e.is_dir {
+            return Err("目录暂不支持跨驱动/框架复制".into());
+        }
+        let info = self.download(e).await?;
+        let tmp_path = std::env::temp_dir().join(format!("openlist-rs-copy-{}", uuid::Uuid::new_v4()));
+        if let Some(path) = &info.local_path {
+            // 本机存储：直接磁盘复制
+            let mut src = tokio::fs::File::open(path)
+                .await
+                .map_err(|err| format!("打开源文件失败: {err}"))?;
+            let mut dst = tokio::fs::File::create(&tmp_path)
+                .await
+                .map_err(|err| format!("创建临时文件失败: {err}"))?;
+            tokio::io::copy(&mut src, &mut dst)
+                .await
+                .map_err(|err| format!("磁盘复制失败: {err}"))?;
+        } else {
+            let mut req = reqwest::Client::new().get(&info.url);
+            for (k, v) in &info.headers {
+                req = req.header(k, v);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|err| format!("下载源文件失败: {err}"))?
+                .error_for_status()
+                .map_err(|err| format!("下载源文件失败: {err}"))?;
+            let mut f = tokio::fs::File::create(&tmp_path)
+                .await
+                .map_err(|err| format!("创建临时文件失败: {err}"))?;
+            futures_util::TryStreamExt::try_for_each(
+                resp.bytes_stream(),
+                |chunk| async {
+                    use tokio::io::AsyncWriteExt;
+                    f.write_all(&chunk)
+                        .await
+                        .map_err(|err| std::io::Error::other(err.to_string()))
+                },
+            )
+            .await
+            .map_err(|err| format!("下载源文件失败: {err}"))?;
+            use tokio::io::AsyncWriteExt;
+            f.flush()
+                .await
+                .map_err(|err| format!("刷新临时文件失败: {err}"))?;
+        }
+        let size = tokio::fs::metadata(&tmp_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let file = tokio::fs::File::open(&tmp_path)
+            .await
+            .map_err(|err| format!("打开临时文件失败: {err}"))?;
+        let input = PutInput::new(e.name.clone(), size, Box::pin(file));
+        let r = self.put(dst_dir_fid, input).await;
+        let _ = tokio::fs::remove_file(&tmp_path);
+        r
     }
 }

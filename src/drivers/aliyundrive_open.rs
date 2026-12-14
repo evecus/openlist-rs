@@ -795,6 +795,7 @@ impl AliyundriveOpen {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -1028,6 +1029,10 @@ impl AliyundriveOpen {
             name,
             size: declared_size,
             reader,
+            md5: _,
+            sha1,
+            sha256: _,
+            mod_time,
         } = input;
         let tmp_path = temp_file_path();
         let _guard = TempFileGuard(tmp_path.clone());
@@ -1063,18 +1068,25 @@ impl AliyundriveOpen {
         let drive_id = self.drive_id.lock().unwrap().clone();
         let part_size = cal_part_size(size);
         let count: u64 = size.div_ceil(part_size);
-        // Go 用文件 mtime/ctime；上传流没有时间信息，用当前 UTC 时间
+        // PutInput 带修改时间时保留原文件时间，否则用当前 UTC 时间
         let now = iso_now();
+        let mtime = mod_time
+            .map(iso_from_unix_secs)
+            .unwrap_or_else(|| now.clone());
         let mut create_data = json!({
             "drive_id": drive_id,
             "parent_file_id": dst,
             "name": name,
             "type": "file",
             "check_name_mode": "ignore",
-            "local_modified_at": now.clone(),
+            "local_modified_at": mtime,
             "local_created_at": now,
             "part_info_list": make_part_infos(count),
         });
+        // 上层带 sha1 时直接用作全文件哈希（秒传免再算）
+        if let Some(h) = sha1.filter(|_| rapid_upload) {
+            full_sha1 = Some(h);
+        }
         if rapid_upload {
             create_data["size"] = json!(size);
             create_data["pre_hash"] = json!(pre_hash);
@@ -1403,6 +1415,15 @@ fn iso_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
+    iso_from_unix_ms(now_ms)
+}
+
+/// unix 秒 -> 阿里 ISO 格式（含毫秒 UTC）
+fn iso_from_unix_secs(secs: i64) -> String {
+    iso_from_unix_ms(secs * 1000)
+}
+
+fn iso_from_unix_ms(now_ms: i64) -> String {
     let ms = now_ms.rem_euclid(1000);
     let secs = now_ms.div_euclid(1000);
     let (days, sec_of_day) = (secs.div_euclid(86400), secs.rem_euclid(86400));
@@ -1540,5 +1561,54 @@ mod tests {
         let (s, e) = proof_range("token", 5).unwrap();
         assert!(s < 5 && e <= 5 && e > s);
         assert_eq!(proof_range("token", 0).unwrap(), (0, 0));
+    }
+}
+
+// ---------- 定时刷新（Driver 统一接口）+ 自定义操作 ----------
+
+impl AliyundriveOpen {
+    /// 后台定时刷新入口：access_token 临期自动续期
+    pub async fn refresh_token_now(&self) -> Result<(), String> {
+        self.refresh_token().await
+    }
+
+    /// 自定义操作（对齐 Go Other：video_preview / xbyvideo_preview 等）
+    /// args: {"method": "video_preview", "file_id": "...", "image_size": ...}
+    pub async fn other(
+        &self,
+        method: &str,
+        _query: &Value,
+        _header: &Value,
+        body: &Value,
+    ) -> Result<Value, String> {
+        match method {
+            "video_preview" | "xbyvideo_preview" => {
+                let file_id = body
+                    .get("file_id")
+                    .or_else(|| _query.get("file_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if file_id.is_empty() {
+                    return Err("缺少 file_id".into());
+                }
+                let drive_id = self.drive_id.lock().unwrap().clone();
+                let api = "/adrive/v1.0/openFile/get_video_preview_playinfo";
+                let mut data = json!({
+                    "drive_id": drive_id,
+                    "file_id": file_id,
+                    "category": "live_transcoding",
+                    "url_expire_sec": 14400,
+                });
+                if let Some(template) = body.get("template_id").and_then(|v| v.as_str()) {
+                    data["template_id"] = json!(template);
+                }
+                if let Some(isz) = body.get("image_size").and_then(|v| v.as_i64()) {
+                    data["image_size"] = json!(isz);
+                }
+                self.request(LimitType::Other, Method::POST, api, Some(data), false)
+                    .await
+            }
+            _ => Err(format!("不支持的自定义操作: {method}")),
+        }
     }
 }

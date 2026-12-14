@@ -190,6 +190,9 @@ pub enum Credential {
         password: String,
         #[serde(default = "default_webdav_root")]
         root_path: String,
+        /// 跳过 TLS 证书校验（对齐 Go Addition.TlsInsecureSkipVerify）
+        #[serde(default)]
+        skip_tls_verify: bool,
     },
     /// 123 云盘分享（shareKey + 分享密码，只读）
     Pan123Share {
@@ -868,6 +871,8 @@ use redb::{Database, TableDefinition};
 /// 配置表：单行 "config"，value = nonce(12B) || AES-256-GCM 密文
 const CONFIG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("config");
 const CONFIG_ROW: &str = "config";
+/// 通用 KV 表（断点续传进度、ilanzou Token 等），value = nonce(12B) || 密文
+const KV_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("kv");
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 /// AES-GCM 认证标签长度
@@ -952,6 +957,44 @@ impl Store {
             data.web_pass = pass;
         }
         self.save(&data)
+    }
+
+    // ---------- 通用 KV（进度持久化 / Token 持久化，AES 加密落盘） ----------
+
+    /// 读取 KV；不存在返回 None
+    pub fn kv_get(&self, key: &str) -> Option<String> {
+        let raw: Option<Vec<u8>> = (|| {
+            let txn = self.db.begin_read().ok()?;
+            let table = txn.open_table(KV_TABLE).ok()?;
+            table.get(key).ok()?.map(|v| v.value().to_vec())
+        })();
+        let blob = raw?;
+        decrypt(&self.key, &blob).ok().and_then(|plain| String::from_utf8(plain).ok())
+    }
+
+    /// 写入 KV（加密），失败静默返回（进度持久化不阻塞上传）
+    pub fn kv_set(&self, key: &str, value: &str) {
+        let Ok(blob) = encrypt(&self.key, value.as_bytes()) else {
+            return;
+        };
+        if let Ok(txn) = self.db.begin_write() {
+            if let Ok(mut table) = txn.open_table(KV_TABLE) {
+                if table.insert(key, blob.as_slice()).is_ok() {
+                    let _ = txn.commit();
+                }
+            }
+        }
+    }
+
+    /// 删除 KV
+    pub fn kv_del(&self, key: &str) {
+        if let Ok(txn) = self.db.begin_write() {
+            if let Ok(mut table) = txn.open_table(KV_TABLE) {
+                if table.remove(key).is_ok() {
+                    let _ = txn.commit();
+                }
+            }
+        }
     }
 }
 

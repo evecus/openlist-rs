@@ -405,6 +405,7 @@ impl Terabox {
                 headers: vec![("User-Agent".into(), UA.into())],
                 proxy: true,
                 local_path: None,
+                ..Default::default()
             });
         }
         // official：/api/download + sign → 不跟随重定向，读 Location（对齐 Go linkOfficial）
@@ -467,6 +468,7 @@ impl Terabox {
             headers: vec![("User-Agent".into(), UA.into())],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

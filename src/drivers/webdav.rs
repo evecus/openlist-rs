@@ -19,23 +19,158 @@ pub struct Webdav {
     username: String,
     password: String,
     http: Client,
+    /// Digest 认证协商结果缓存（PUT 等不可重放请求复用）
+    auth_cache: std::sync::Mutex<Option<String>>,
 }
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop><D:displayname/><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"#;
 
 impl Webdav {
-    pub fn new(url: String, username: String, password: String, root_path: String) -> Self {
+    pub fn new(
+        url: String,
+        username: String,
+        password: String,
+        root_path: String,
+        skip_tls_verify: bool,
+    ) -> Self {
         let (origin, base) = split_origin_path(&url);
         // root_path 可为 "Via" / "/Via" / "/"，统一归一后拼到 url 路径之后
         let root = join_vpath(&base, &normalize_vpath(&root_path));
+        // 跳过 TLS 证书校验（对齐 Go Addition.TlsInsecureSkipVerify）
+        let http = Client::builder()
+            .danger_accept_invalid_certs(skip_tls_verify)
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Webdav {
             origin,
             root,
             username,
             password,
-            http: Client::new(),
+            http,
+            auth_cache: std::sync::Mutex::new(None),
         }
+    }
+
+    /// 发送带认证的请求：Basic 优先，服务器要求 Digest（401 + WWW-Authenticate）时
+    /// 自动计算 MD5 摘要重试一次（对齐 gowebdav 自动协商），并缓存供 PUT 复用。
+    /// 仅用于可重放（缓冲 body）请求。
+    async fn dav_send(
+        &self,
+        method: Method,
+        url: &str,
+        rb: reqwest::RequestBuilder,
+        op: &str,
+    ) -> Result<reqwest::Response, String> {
+        let mut req = rb
+            .try_clone()
+            .ok_or_else(|| format!("{op} 请求体不可重放"))?
+            .basic_auth(&self.username, Some(&self.password));
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| format!("{op} 请求失败: {e}"))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let challenge = resp
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if !challenge.to_ascii_lowercase().starts_with("digest") {
+                return Ok(resp);
+            }
+            let auth = match Self::digest_auth_value(
+                &self.username,
+                &self.password,
+                &challenge,
+                method.as_str(),
+                url,
+            ) {
+                Some(a) => a,
+                None => return Ok(resp),
+            };
+            *self.auth_cache.lock().unwrap() = Some(auth.clone());
+            resp = rb
+                .header("Authorization", auth)
+                .send()
+                .await
+                .map_err(|e| format!("{op} 请求失败: {e}"))?;
+        }
+        Ok(resp)
+    }
+
+    /// RFC 2617 Digest MD5（qop=auth / 无 qop 两种响应格式）
+    fn digest_auth_value(
+        username: &str,
+        password: &str,
+        challenge: &str,
+        method: &str,
+        url: &str,
+    ) -> Option<String> {
+        use md5::{Digest, Md5};
+        let md5hex = |b: &[u8]| -> String { hex::encode(Md5::digest(b)) };
+        let mut nonce = String::new();
+        let mut realm = String::new();
+        let mut opaque: Option<String> = None;
+        let mut algorithm = String::from("MD5");
+        let mut qop: Option<String> = None;
+        for part in challenge.split(',').map(str::trim) {
+            let (k, v) = match part.split_once('=') {
+                Some(kv) => kv,
+                None => continue,
+            };
+            let v = v.trim_matches('"').to_string();
+            match k.to_ascii_lowercase().as_str() {
+                "nonce" => nonce = v,
+                "realm" => realm = v,
+                "opaque" => opaque = Some(v),
+                "algorithm" => algorithm = v.to_ascii_uppercase(),
+                "qop" => qop = Some(v),
+                _ => {}
+            }
+        }
+        if nonce.is_empty() || algorithm != "MD5" {
+            return None;
+        }
+        // uri：取 path + query（不含 scheme://host）
+        let uri = match url.split_once("//") {
+            Some((_, rest)) => rest.split_once('/').map(|(_, p)| format!("/{p}")).unwrap_or_else(|| "/".into()),
+            None => "/".into(),
+        };
+        let ha1 = md5hex(format!("{username}:{realm}:{password}").as_bytes());
+        let ha2 = md5hex(format!("{method}:{uri}").as_bytes());
+        let auth = match qop {
+            Some(qops) if qops.to_ascii_lowercase().split(',').any(|q| q.trim() == "auth") => {
+                let cnonce = md5hex(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .subsec_nanos()
+                        .to_string()
+                        .as_bytes(),
+                );
+                let response = md5hex(
+                    format!("{ha1}:{nonce}:00000001:{cnonce}:auth:{ha2}").as_bytes(),
+                );
+                format!(
+                    "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm=MD5, response=\"{response}\", qop=auth, nc=00000001, cnonce=\"{cnonce}\"{}",
+                    opaque
+                        .map(|o| format!(", opaque=\"{o}\""))
+                        .unwrap_or_default()
+                )
+            }
+            _ => {
+                let response = md5hex(format!("{ha1}:{nonce}:{ha2}").as_bytes());
+                format!(
+                    "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\"{}",
+                    opaque
+                        .map(|o| format!(", opaque=\"{o}\""))
+                        .unwrap_or_default()
+                )
+            }
+        };
+        Some(auth)
     }
 
     /// 对齐 Init()：PROPFIND Depth:0 校验根路径可达
@@ -72,30 +207,35 @@ impl Webdav {
     async fn propfind(&self, path: &str, depth: &str) -> Result<u16, String> {
         let url = format!("{}{}", self.origin, encode_vpath(path));
         let resp = self
-            .http
-            .request(Method::from_bytes(b"PROPFIND").unwrap(), &url)
-            .basic_auth(&self.username, Some(&self.password))
-            .header("Depth", depth)
-            .header("Content-Type", "application/xml")
-            .body(PROPFIND_BODY)
-            .send()
-            .await
-            .map_err(|e| format!("PROPFIND 请求失败: {e}"))?;
+            .dav_send(
+                Method::from_bytes(b"PROPFIND").unwrap(),
+                &url,
+                self.http
+                    .request(Method::from_bytes(b"PROPFIND").unwrap(), &url)
+                    .header("Depth", depth)
+                    .header("Content-Type", "application/xml")
+                    .body(PROPFIND_BODY),
+                "PROPFIND",
+            )
+            .await?;
         Ok(resp.status().as_u16())
     }
 
     pub async fn list(&self, parent_fid: &str) -> Result<Vec<Entry>, String> {
         let dir = self.resolve_abs(parent_fid);
+        let list_url = format!("{}{}", self.origin, encode_vpath(&dir));
         let resp = self
-            .http
-            .request(Method::from_bytes(b"PROPFIND").unwrap(), format!("{}{}", self.origin, encode_vpath(&dir)))
-            .basic_auth(&self.username, Some(&self.password))
-            .header("Depth", "1")
-            .header("Content-Type", "application/xml")
-            .body(PROPFIND_BODY)
-            .send()
-            .await
-            .map_err(|e| format!("PROPFIND 请求失败: {e}"))?;
+            .dav_send(
+                Method::from_bytes(b"PROPFIND").unwrap(),
+                &list_url,
+                self.http
+                    .request(Method::from_bytes(b"PROPFIND").unwrap(), &list_url)
+                    .header("Depth", "1")
+                    .header("Content-Type", "application/xml")
+                    .body(PROPFIND_BODY),
+                "PROPFIND",
+            )
+            .await?;
         let status = resp.status().as_u16();
         if status == reqwest::StatusCode::UNAUTHORIZED.as_u16() {
             return Err("WebDAV 认证失败：用户名或密码错误".into());
@@ -162,6 +302,7 @@ impl Webdav {
             headers: vec![("Authorization".into(), auth)],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -188,14 +329,16 @@ impl Webdav {
         let url = format!("{}{}", self.origin, encode_vpath(src_abs));
         let dest = format!("{}{}", self.origin, encode_vpath(dst_abs));
         let resp = self
-            .http
-            .request(Method::from_bytes(method.as_bytes()).unwrap(), &url)
-            .basic_auth(&self.username, Some(&self.password))
-            .header("Destination", &dest)
-            .header("Overwrite", "T")
-            .send()
-            .await
-            .map_err(|e| format!("{method} 请求失败: {e}"))?;
+            .dav_send(
+                Method::from_bytes(method.as_bytes()).unwrap(),
+                &url,
+                self.http
+                    .request(Method::from_bytes(method.as_bytes()).unwrap(), &url)
+                    .header("Destination", &dest)
+                    .header("Overwrite", "T"),
+                method,
+            )
+            .await?;
         check_dav_status(resp.status().as_u16(), method)
     }
 
@@ -211,12 +354,13 @@ impl Webdav {
             cur = join_vpath(&cur, &format!("/{seg}"));
             let url = format!("{}{}", self.origin, encode_vpath(&cur));
             let resp = self
-                .http
-                .request(Method::from_bytes(b"MKCOL").unwrap(), &url)
-                .basic_auth(&self.username, Some(&self.password))
-                .send()
-                .await
-                .map_err(|e| format!("MKCOL 请求失败: {e}"))?;
+                .dav_send(
+                    Method::from_bytes(b"MKCOL").unwrap(),
+                    &url,
+                    self.http.request(Method::from_bytes(b"MKCOL").unwrap(), &url),
+                    "MKCOL",
+                )
+                .await?;
             let status = resp.status().as_u16();
             // 405 = 已存在（MkdirAll 语义：容忍），201 = 创建成功
             if status != 405 && status != 201 && !(200..300).contains(&status) {
@@ -272,12 +416,8 @@ impl Webdav {
         let path = self.src_path(e);
         let url = format!("{}{}", self.origin, encode_vpath(&path));
         let resp = self
-            .http
-            .delete(&url)
-            .basic_auth(&self.username, Some(&self.password))
-            .send()
-            .await
-            .map_err(|e| format!("DELETE 请求失败: {e}"))?;
+            .dav_send(Method::DELETE, &url, self.http.delete(&url), "DELETE")
+            .await?;
         let status = resp.status().as_u16();
         // 404 视为已删除（RemoveAll 幂等语义）
         if status == 404 || status == 200 || status == 204 {
@@ -286,23 +426,57 @@ impl Webdav {
         Err(format!("DELETE 返回 {status}"))
     }
 
-    /// 对齐 Put：PUT 流式上传（Content-Type 按扩展名推断；
-    /// 不手设 Content-Length，reqwest 对流式 body 走 chunked，避免与实际字节数冲突）
+    /// 对齐 Put：PUT 上传（Content-Type 按扩展名推断）。
+    /// 第 3 步改进：先落临时文件，上传带 Content-Length（部分服务器拒绝 chunked）；
+    /// Digest 服务器复用此前协商缓存的 Authorization（PUT 流不可重放，无法自动协商）。
     pub async fn put(&self, dst_dir_fid: &str, input: super::PutInput) -> Result<(), String> {
         use tokio_util::io::ReaderStream;
+        // 上传流落临时文件（拿真实大小 + 可重放性）
+        let tmp_path = std::env::temp_dir().join(format!("openlist-rs-webdav-{}", uuid::Uuid::new_v4()));
+        let spooled = super::upload::SpooledUpload::spool(
+            input.reader,
+            tmp_path,
+            super::upload::HashWant::default(),
+        )
+        .await?;
+        let size = spooled.size;
+        let r = self.put_file(&spooled.path, dst_dir_fid, &input.name, size).await;
+        super::upload::cleanup(&spooled.path);
+        r
+    }
+
+    /// 从临时文件上传（内部实现）
+    async fn put_file(
+        &self,
+        file_path: &std::path::Path,
+        dst_dir_fid: &str,
+        name: &str,
+        size: u64,
+    ) -> Result<(), String> {
+        use tokio_util::io::ReaderStream;
         let dst_dir = self.resolve_abs(dst_dir_fid);
-        let dst = join_vpath(&dst_dir, &format!("/{}", input.name));
+        let dst = join_vpath(&dst_dir, &format!("/{name}"));
         let url = format!("{}{}", self.origin, encode_vpath(&dst));
-        let mimetype = mime_by_ext(&input.name);
-        let resp = self
+        let mimetype = mime_by_ext(name);
+        let file = tokio::fs::File::open(file_path)
+            .await
+            .map_err(|e| format!("打开临时文件失败: {e}"))?;
+        let mut req = self
             .http
             .put(&url)
-            .basic_auth(&self.username, Some(&self.password))
             .header("Content-Type", mimetype)
+            .header(reqwest::header::CONTENT_LENGTH, size)
             .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
-                input.reader,
+                file,
                 64 * 1024,
-            )))
+            )));
+        // Digest 缓存优先（不可重放流），否则 Basic
+        let cached = self.auth_cache.lock().unwrap().clone();
+        match cached {
+            Some(auth) => req = req.header("Authorization", auth),
+            None => req = req.basic_auth(&self.username, Some(&self.password)),
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("PUT 请求失败: {e}"))?;

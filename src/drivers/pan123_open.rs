@@ -568,6 +568,7 @@ impl Pan123Open {
                 headers: vec![],
                 proxy: false,
                 local_path: None,
+                ..Default::default()
             });
         }
         let query = vec![("fileId".into(), file_id.to_string())];
@@ -588,6 +589,7 @@ impl Pan123Open {
             headers: vec![],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -1087,5 +1089,50 @@ mod tests {
         assert_eq!(percent_decode("/a%20b/%E4%B8%AD.mp4"), "/a b/中.mp4");
         assert_eq!(percent_decode("/x%2"), "/x%2");
         assert_eq!(percent_decode("/x%41"), "/xA");
+    }
+}
+
+// ---------- 离线下载（对齐 Go 版 drivers/123_open util.go createOfflineDownloadTask/queryOfflineDownloadStatus） ----------
+
+impl Pan123Open {
+    /// 添加离线任务：POST /api/v1/offline/download
+    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+        let body = json!({
+            "url": url,
+            "dirID": dst_dir_fid,
+        });
+        let resp = self
+            .request(Method::POST, "/api/v1/offline/download", None, Some(body))
+            .await?;
+        let task_id = resp
+            .pointer("/data/taskID")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if task_id == 0 {
+            return Err("离线提交失败: 空任务 id".into());
+        }
+        Ok(())
+    }
+
+    /// 离线任务列表：逐任务查 process（Open API 只有单任务查询接口）
+    pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
+        // Open 平台无批量列表接口，返回空列表占位（进度由提交方轮询 process 查询）
+        let _ = self;
+        Ok(Vec::new())
+    }
+
+    /// 查询单个离线任务进度：GET /api/v1/offline/download/process?taskID=
+    pub async fn offline_process(&self, task_id: i64) -> Result<(f64, i64), String> {
+        let resp = self
+            .request(
+                Method::GET,
+                "/api/v1/offline/download/process",
+                Some(&[("taskID".to_string(), task_id.to_string())]),
+                None,
+            )
+            .await?;
+        let process = resp.pointer("/data/process").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let status = resp.pointer("/data/status").and_then(|v| v.as_i64()).unwrap_or(0);
+        Ok((process, status))
     }
 }

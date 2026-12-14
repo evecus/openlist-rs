@@ -383,6 +383,7 @@ impl AlistV3 {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 

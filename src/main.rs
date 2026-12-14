@@ -57,6 +57,9 @@ async fn main() {
 
     let state = AppState::new(&args.dir);
 
+    // 后台定时刷新令牌：阿里系每 2 小时、139 每 12 小时（对齐 Go internal/bootstrap 定时器）
+    spawn_token_refresh(&state);
+
     let app = Router::new()
         // 自有面板 API
         .route("/api/accounts", get(api::list_accounts).post(api::add_account))
@@ -88,6 +91,17 @@ async fn main() {
         .route("/api/fs/put", post(compat::compat_fs_put))
         .route("/api/fs/form", post(compat::compat_fs_form))
         .route("/api/fs/put/progress", get(compat::compat_fs_put_progress))
+        // 第 3 步扩展：容量 / 自定义操作 / 离线下载
+        .route("/api/fs/space", post(compat::compat_fs_space))
+        .route("/api/fs/other", post(compat::compat_fs_other))
+        .route(
+            "/api/fs/add_offline_download",
+            post(compat::compat_offline_download),
+        )
+        .route(
+            "/api/fs/offline_download/progress",
+            get(compat::compat_offline_progress),
+        )
         .route("/d/{*path}", get(compat::compat_down))
         .route("/p/{*path}", get(compat::compat_proxy))
         .layer(axum::middleware::from_fn_with_state(
@@ -174,4 +188,62 @@ fn prompt_input(prompt: &str) -> String {
         panic!("输入不能为空");
     }
     trimmed
+}
+
+/// 后台定时刷新令牌：阿里系（旧版/分享/开放平台）每 2 小时，139 每 12 小时。
+/// 仅对已启用账号操作；单个账号失败只打印，不影响其他账号。
+fn spawn_token_refresh(state: &AppState) {
+    use crate::config::Credential;
+    let st = state.clone();
+    tokio::spawn(async move {
+        const ALI_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
+        const P139_INTERVAL: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+        let mut ali = tokio::time::interval(ALI_INTERVAL);
+        ali.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut p139 = tokio::time::interval(P139_INTERVAL);
+        p139.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ali.tick(); // 首个 tick 立即返回，跳过（启动时不刷）
+        p139.tick();
+        loop {
+            tokio::select! {
+                _ = ali.tick() => refresh_accounts(&st, |kind| matches!(kind, "aliyundrive" | "aliyundrive_share" | "aliyundrive_open")).await,
+                _ = p139.tick() => refresh_accounts(&st, |kind| kind == "pan139").await,
+            }
+        }
+    });
+
+    async fn refresh_accounts<F: Fn(&str) -> bool>(st: &AppState, want: F) {
+        let accounts: Vec<(String, &'static str)> = {
+            let data = st.store.data.lock().unwrap();
+            data.accounts
+                .iter()
+                .filter(|a| a.enabled)
+                .filter_map(|a| {
+                    let kind = match &a.cred {
+                        Credential::Yun139 { .. } => "pan139",
+                        Credential::Aliyundrive { .. } => "aliyundrive",
+                        Credential::AliyundriveShare { .. } => "aliyundrive_share",
+                        Credential::AliyundriveOpen { .. } => "aliyundrive_open",
+                        _ => "",
+                    };
+                    if kind.is_empty() {
+                        None
+                    } else {
+                        Some((a.id.clone(), kind))
+                    }
+                })
+                .collect()
+        };
+        for (id, kind) in accounts {
+            if !want(kind) {
+                continue;
+            }
+            let Ok(driver) = st.get_driver(&id).await else {
+                continue;
+            };
+            if let Err(e) = driver.refresh_tokens().await {
+                eprintln!("定时刷新令牌失败（{kind} {id}）: {e}");
+            }
+        }
+    }
 }

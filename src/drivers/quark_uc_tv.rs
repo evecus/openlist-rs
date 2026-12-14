@@ -519,6 +519,7 @@ impl QuarkUcTv {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 

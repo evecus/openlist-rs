@@ -355,6 +355,7 @@ impl GoogleDrive {
             // 浏览器无法附带 Bearer 头，必须经后端 /api/stream 中转（对齐 Go 版 OnlyProxy）
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

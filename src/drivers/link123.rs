@@ -157,6 +157,7 @@ impl Pan123Link {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 

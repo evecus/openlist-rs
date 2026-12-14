@@ -701,6 +701,7 @@ impl Weiyun {
             headers: vec![("Cookie".into(), cookie)],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

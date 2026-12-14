@@ -732,6 +732,7 @@ impl Pan115 {
             ],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 }
@@ -2379,5 +2380,71 @@ impl Pan115 {
         } else {
             self.upload_by_multipart(&oss_params, &tmp, size).await
         }
+    }
+}
+
+// ---------- 离线下载（Driver 统一接口） ----------
+
+impl Pan115 {
+    /// 添加离线任务（单 URL），复用 add_offline_task_uris
+    pub async fn offline_download(&self, url: &str, dst_dir_fid: &str) -> Result<(), String> {
+        self.add_offline_task_uris(&[url.to_string()], dst_dir_fid)
+            .await?;
+        Ok(())
+    }
+
+    /// 离线任务列表：webapi lixian task_lists
+    pub async fn offline_list(&self) -> Result<Vec<super::OfflineTask>, String> {
+        // 115 web 离线列表接口（带 Cookie）
+        let form = [
+            ("ct", "lixian".to_string()),
+            ("ac", "task_lists".to_string()),
+            ("page", "1".to_string()),
+            ("size", "50".to_string()),
+        ];
+        let v = self
+            .request(Method::GET, "https://115.com/web/lixian/", Some(&form), None)
+            .await?;
+        let tasks = v
+            .get("tasks")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(tasks
+            .iter()
+            .map(|t| {
+                let status = t.get("status").and_then(|s| s.as_i64()).unwrap_or(-1);
+                super::OfflineTask {
+                    task_id: t
+                        .get("info_hash")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    name: t
+                        .get("name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    size: t.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                    progress: t
+                        .get("progress")
+                        .and_then(|s| s.as_str())
+                        .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
+                        .unwrap_or(0.0),
+                    status: match status {
+                        2 => "succeeded",
+                        -1 | 4 | 11 => "failed",
+                        0 | 1 => "working",
+                        _ => "pending",
+                    }
+                    .to_string(),
+                    message: t
+                        .get("del_path")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                }
+            })
+            .collect())
     }
 }

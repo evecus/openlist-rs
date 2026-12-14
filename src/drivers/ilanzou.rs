@@ -77,13 +77,14 @@ pub struct Ilanzou {
     user_id: Mutex<String>,
     account: Mutex<String>,
     root_folder_id: String,
-    #[allow(dead_code)]
     store: Arc<Store>,
+    /// 账号 id（Token 持久化 key 前缀）
+    account_id: String,
 }
 
 impl Ilanzou {
     pub fn new(
-        _account_id: &str,
+        account_id: &str,
         site: String,
         username: String,
         password: String,
@@ -121,6 +122,7 @@ impl Ilanzou {
                 root_folder_id.trim().to_string()
             },
             store,
+            account_id: account_id.to_string(),
         }
     }
 
@@ -131,8 +133,22 @@ impl Ilanzou {
     }
 
     fn save_token(&self, token: &str) {
-        // appToken 仅保存在运行期
         *self.token.lock().unwrap() = token.to_string();
+        // Token 持久化（redb kv，加密落盘），重启后免重新登录
+        self.store
+            .kv_set(&format!("ilanzou:token:{}", self.account_id), token);
+    }
+
+    /// 启动时从 kv 恢复持久化 Token
+    fn load_token(&self) {
+        if let Some(t) = self
+            .store
+            .kv_get(&format!("ilanzou:token:{}", self.account_id))
+        {
+            if !t.is_empty() {
+                *self.token.lock().unwrap() = t;
+            }
+        }
     }
 
     async fn login(&self) -> Result<(), String> {
@@ -160,6 +176,8 @@ impl Ilanzou {
     }
 
     pub async fn validate(&self) -> Result<(), String> {
+        // 启动时先恢复持久化 Token，命中则免登录
+        self.load_token();
         if self.uuid.lock().unwrap().is_empty() {
             let v = self
                 .unproved("/getUuid", reqwest::Method::GET, None, None)
@@ -439,7 +457,13 @@ impl Ilanzou {
     }
 
     pub async fn download(&self, e: &Entry) -> Result<DownloadInfo, String> {
-        self.download_with_size(e).await.map(|(info, _)| info)
+        // 探测到的大小直接填进 DownloadInfo.size，上层免重复 HEAD
+        self.download_with_size(e)
+            .await
+            .map(|(mut info, size)| {
+                info.size = size;
+                info
+            })
     }
 
     /// 解析直链并 HEAD 探测真实大小（对齐 Go Link：5s 超时 HEAD 取 Content-Length 填 ContentLength）。
@@ -548,6 +572,7 @@ impl Ilanzou {
                 headers: vec![],
                 proxy: false,
                 local_path: None,
+                ..Default::default()
             },
             size,
         ))

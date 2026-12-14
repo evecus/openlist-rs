@@ -232,6 +232,7 @@ impl Pan123Share {
             headers: vec![("Referer".into(), referer)],
             proxy: true,
             local_path: None,
+            ..Default::default()
         })
     }
 

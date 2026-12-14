@@ -741,6 +741,7 @@ async fn do_put(
     size: u64,
     reader: Pin<Box<dyn tokio::io::AsyncRead + Send>>,
     overwrite: bool,
+    headers: &HeaderMap,
 ) -> Result<(), String> {
     let path = normalize_path(path);
     if name.is_empty() {
@@ -766,12 +767,28 @@ async fn do_put(
         name,
         size,
         reader: Box::pin(super::drivers::ProgressReader::new(reader, progress)),
+        // /api/fs/put|form 可选透传：X-File-Md5 / X-File-Sha1 / X-File-Sha256（秒传）、
+        // X-File-Mod-Time（unix 秒，保留原文件时间）
+        md5: header_str_opt(&headers, "X-File-Md5"),
+        sha1: header_str_opt(&headers, "X-File-Sha1"),
+        sha256: header_str_opt(&headers, "X-File-Sha256"),
+        mod_time: header_str_opt(&headers, "X-File-Mod-Time")
+            .and_then(|v| v.trim().parse::<i64>().ok()),
     };
     let r = driver.put(&dst_fid, input).await;
     st.upload_progress.lock().unwrap().remove(&path);
     r?;
     st.invalidate_dir_cache(&acc_id, &dst_fid);
     Ok(())
+}
+
+/// 取请求头字符串（trim 后非空才返回）
+fn header_str_opt(headers: &HeaderMap, key: &str) -> Option<String> {
+    headers
+        .get(key)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// POST /api/fs/put —— 原始 body 流式上传
@@ -810,7 +827,7 @@ pub(crate) async fn compat_fs_put(
         .to_string();
 
     let reader = StreamReader::new(body.into_data_stream().map_err(io_err));
-    match do_put(&st, &path, name, size, Box::pin(reader), overwrite).await {
+    match do_put(&st, &path, name, size, Box::pin(reader), overwrite, &headers).await {
         Ok(()) => compat_ok(Value::Null),
         Err(e) => compat_err(e, 500),
     }
@@ -907,7 +924,7 @@ pub(crate) async fn compat_fs_form(
             return compat_err(format!("打开临时文件失败: {e}"), 500);
         }
     };
-    let r = do_put(&st, &path, name, size, Box::pin(file), overwrite).await;
+    let r = do_put(&st, &path, name, size, Box::pin(file), overwrite, &headers).await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
     match r {
         Ok(()) => compat_ok(Value::Null),
@@ -923,4 +940,144 @@ pub(crate) async fn compat_fs_put_progress(State(st): State<AppState>) -> Respon
         data.insert(k.clone(), json!(v.load(Ordering::Relaxed)));
     }
     compat_ok(Value::Object(data))
+}
+
+// ============================================================
+// 第 3 步扩展：/api/fs/space、/api/fs/other、离线下载
+// ============================================================
+
+/// POST /api/fs/space —— 容量查询（对齐任务清单 3B）
+/// 请求体 {path}；path 第一段定位账号，返回 {total, used}（字节）；不支持的驱动返回 null
+pub(crate) async fn compat_fs_space(
+    State(st): State<AppState>,
+    Json(req): Json<CompatSpaceReq>,
+) -> Response {
+    let path = normalize_path(&req.path);
+    let seg = path.split('/').filter(|s| !s.is_empty()).next().unwrap_or("");
+    let accounts: Vec<Account> = st.store.data.lock().unwrap().accounts.clone();
+    let Some(acc) = accounts.iter().find(|a| a.name == seg) else {
+        return compat_err(format!("找不到网盘账号: {seg}"), 500);
+    };
+    let driver = match st.get_driver(&acc.id).await {
+        Ok(d) => d,
+        Err(e) => return compat_err(e, 500),
+    };
+    match driver.space_info().await {
+        Ok(Some((used, total))) => compat_ok(json!({ "total": total, "used": used })),
+        Ok(None) => compat_ok(json!({ "total": null, "used": null })),
+        Err(e) => compat_err(e, 500),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CompatSpaceReq {
+    #[serde(default)]
+    path: String,
+}
+
+/// POST /api/fs/other —— 自定义操作（对齐 Go FsOther /api/fs/other）
+/// 请求体 {path, method, query, header, body}
+pub(crate) async fn compat_fs_other(
+    State(st): State<AppState>,
+    Json(req): Json<CompatOtherReq>,
+) -> Response {
+    let (acc_id, parent_fid, entry) = match st.resolve_write_entry(&req.path).await {
+        Ok(v) => v,
+        Err(e) => return compat_err(e, 500),
+    };
+    let driver = match st.get_driver(&acc_id).await {
+        Ok(d) => d,
+        Err(e) => return compat_err(e, 500),
+    };
+    // Go 版 args：path + 其余字段进 other；这里把 path/file 拼进 body 方便驱动取用
+    let mut body = req.body.unwrap_or(json!({}));
+    if !body.is_object() {
+        body = json!({});
+    }
+    body["path"] = json!(normalize_path(&req.path));
+    body["fid"] = json!(entry.fid);
+    body["name"] = json!(entry.name);
+    body["parent_fid"] = json!(parent_fid);
+    let _ = acc_id;
+    match driver.other(&req.method, &req.query.unwrap_or(json!({})), &req.header.unwrap_or(json!({})), &body).await {
+        Ok(v) => compat_ok(v),
+        Err(e) => compat_err(e, 500),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CompatOtherReq {
+    path: String,
+    #[serde(default)]
+    method: String,
+    #[serde(default)]
+    query: Option<Value>,
+    #[serde(default)]
+    header: Option<Value>,
+    #[serde(default)]
+    body: Option<Value>,
+}
+
+/// POST /api/fs/add_offline_download —— 添加离线任务（对齐 Go AddOfflineDownload）
+/// 请求体 {path, urls: ["..."], tool?（可选，忽略：按目标账号驱动自动选择）}
+pub(crate) async fn compat_offline_download(
+    State(st): State<AppState>,
+    Json(req): Json<CompatOfflineReq>,
+) -> Response {
+    let (acc_id, dst_fid) = match st.resolve_write_dir(&req.path).await {
+        Ok(v) => v,
+        Err(e) => return compat_err(e, 500),
+    };
+    let driver = match st.get_driver(&acc_id).await {
+        Ok(d) => d,
+        Err(e) => return compat_err(e, 500),
+    };
+    let mut added = 0usize;
+    for url in &req.urls {
+        let url = url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        if let Err(e) = driver.offline_download(url, &dst_fid).await {
+            return compat_err(format!("{url}: {e}"), 500);
+        }
+        added += 1;
+    }
+    compat_ok(json!({ "count": added }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CompatOfflineReq {
+    path: String,
+    #[serde(default)]
+    urls: Vec<String>,
+    #[serde(default)]
+    tool: Option<String>,
+}
+
+/// GET /api/fs/offline_download/progress?path=/账号 —— 离线任务列表
+pub(crate) async fn compat_offline_progress(
+    State(st): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<CompatOfflineProgressQuery>,
+) -> Response {
+    let path = normalize_path(&q.path);
+    let seg = path.split('/').filter(|s| !s.is_empty()).next().unwrap_or("");
+    let accounts: Vec<Account> = st.store.data.lock().unwrap().accounts.clone();
+    let Some(acc) = accounts.iter().find(|a| a.name == seg) else {
+        return compat_err(format!("找不到网盘账号: {seg}"), 500);
+    };
+    let driver = match st.get_driver(&acc.id).await {
+        Ok(d) => d,
+        Err(e) => return compat_err(e, 500),
+    };
+    match driver.offline_list().await {
+        Ok(tasks) => compat_ok(json!({ "tasks": tasks })),
+        Err(e) => compat_err(e, 500),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CompatOfflineProgressQuery {
+    #[serde(default)]
+    path: String,
 }

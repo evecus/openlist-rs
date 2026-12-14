@@ -229,6 +229,9 @@ pub(crate) struct AddAccountReq {
     // webdav：服务器地址（用户名/密码复用 username/password 字段）
     #[serde(default)]
     url: Option<String>,
+    // webdav：跳过 TLS 证书校验
+    #[serde(default)]
+    skip_tls_verify: Option<bool>,
     // 123pan_share：分享 key / 分享密码 / 可选 accesstoken
     #[serde(default)]
     share_key: Option<String>,
@@ -685,6 +688,7 @@ pub(crate) async fn add_account(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("/")
                     .to_string(),
+                skip_tls_verify: req.skip_tls_verify.unwrap_or(false),
             })
         }
         "123pan_share" | "123share" => {
@@ -2446,6 +2450,7 @@ pub(crate) async fn edit_account(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("/")
                     .to_string(),
+                skip_tls_verify: req.skip_tls_verify.unwrap_or(false),
             })
         }
         "123pan_share" | "123share" => {

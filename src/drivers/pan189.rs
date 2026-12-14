@@ -553,6 +553,7 @@ impl Cloud189 {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 

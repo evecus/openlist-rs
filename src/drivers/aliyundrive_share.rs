@@ -415,6 +415,7 @@ impl AliyundriveShare {
             headers: vec![("Referer".to_string(), REFERER.to_string())],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -443,4 +444,14 @@ fn json_str(v: &Value, key: &str) -> String {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+// ---------- 定时刷新（Driver 统一接口） ----------
+
+impl AliyundriveShare {
+    /// 后台定时刷新入口：access_token / share_token 临期自动续期
+    pub async fn refresh_share_token_now(&self) -> Result<(), String> {
+        self.ensure_tokens().await;
+        Ok(())
+    }
 }

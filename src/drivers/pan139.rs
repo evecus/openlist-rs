@@ -639,6 +639,7 @@ impl Yun139 {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 
@@ -1490,4 +1491,13 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+// ---------- 定时刷新（Driver 统一接口） ----------
+
+impl Yun139 {
+    /// 后台定时刷新入口：内部 refresh_token 会在临期时自动续期，平时为 no-op
+    pub async fn refresh_auth(&self) -> Result<(), String> {
+        self.refresh_token().await
+    }
 }

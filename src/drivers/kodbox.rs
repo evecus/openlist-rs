@@ -209,6 +209,7 @@ impl Kodbox {
             headers: vec![],
             proxy: false,
             local_path: None,
+            ..Default::default()
         })
     }
 
