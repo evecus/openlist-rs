@@ -5,12 +5,14 @@ mod compat;
 mod config;
 mod drivers;
 mod state;
+mod transfer;
+mod webdav_server;
 
 use clap::{Parser, Subcommand};
 use state::AppState;
 use std::io::{BufRead, Write};
 use axum::{
-    routing::{delete, get, patch, post},
+    routing::{any, delete, get, patch, post},
     Router,
 };
 
@@ -69,9 +71,16 @@ async fn main() {
         // 夸克/UC TV 扫码登录（添加存储时用）
         .route("/api/quark-tv/qr-begin", post(api::quark_tv_qr_begin))
         .route("/api/quark-tv/qr-poll", post(api::quark_tv_qr_poll))
+        // 天翼云盘扫码登录
+        .route("/api/cloud189/qr-begin", post(api::cloud189_qr_begin))
+        .route("/api/cloud189/qr-poll", post(api::cloud189_qr_poll))
         .route("/api/files", get(api::list_files))
         .route("/api/download", get(api::get_download))
         .route("/api/stream", get(api::stream_file))
+        .route(
+            "/api/stream/settings",
+            get(api::get_stream_settings).post(api::update_stream_settings),
+        )
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/auth/status", get(auth::auth_status))
@@ -87,6 +96,11 @@ async fn main() {
         .route("/api/fs/rename", post(compat::compat_fs_rename))
         .route("/api/fs/move", post(compat::compat_fs_move))
         .route("/api/fs/copy", post(compat::compat_fs_copy))
+        // 离线下载任务（网盘 → 本机存储）
+        .route("/api/transfer", post(api::transfer_start).get(api::transfer_list))
+        .route("/api/transfer/{id}/cancel", post(api::transfer_cancel))
+        .route("/api/transfer/{id}/pause", post(api::transfer_pause))
+        .route("/api/transfer/{id}", delete(api::transfer_remove))
         .route("/api/fs/remove", post(compat::compat_fs_remove))
         .route("/api/fs/put", post(compat::compat_fs_put))
         .route("/api/fs/form", post(compat::compat_fs_form))
@@ -104,6 +118,10 @@ async fn main() {
         )
         .route("/d/{*path}", get(compat::compat_down))
         .route("/p/{*path}", get(compat::compat_proxy))
+        // WebDAV 服务端（只读）：PROPFIND 等扩展方法由 handler 内部分派
+        .route("/dav", any(webdav_server::handler))
+        .route("/dav/", any(webdav_server::handler))
+        .route("/dav/{*path}", any(webdav_server::handler))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::auth_guard,
@@ -123,7 +141,7 @@ async fn main() {
 fn run_command(cmd: Cmd, dir: &str) {
     match cmd {
         Cmd::ResetUser => {
-            let store = config::Store::load(dir);
+            let store = open_store(dir);
             let pass = state::random_password();
             store
                 .update_web_auth(Some("admin".to_string()), Some(pass.clone()))
@@ -134,7 +152,7 @@ fn run_command(cmd: Cmd, dir: &str) {
         }
         Cmd::SetAccount => {
             let user = prompt_input("请输入新的面板用户名: ");
-            let store = config::Store::load(dir);
+            let store = open_store(dir);
             // 数据库尚无密码时补一个随机密码，避免出现“有账号无密码”
             let need_pass = {
                 let data = store.data.lock().unwrap();
@@ -154,7 +172,7 @@ fn run_command(cmd: Cmd, dir: &str) {
         }
         Cmd::SetPassword => {
             let pass = prompt_input("请输入新的面板密码: ");
-            let store = config::Store::load(dir);
+            let store = open_store(dir);
             // 数据库尚无账号时补默认 admin，避免出现“有密码无账号”
             let need_user = {
                 let data = store.data.lock().unwrap();
@@ -170,6 +188,20 @@ fn run_command(cmd: Cmd, dir: &str) {
                 .update_web_auth(user, Some(pass))
                 .unwrap_or_else(|e| panic!("写入数据库失败: {e}"));
             println!("面板密码已更新");
+        }
+    }
+}
+
+/// 打开数据目录；失败时给出可操作提示并以非零码退出
+///
+/// 服务运行期间 redb 被独占加锁，此时执行子命令会失败，必须提示先停服务，
+/// 否则旧版直接 panic，用户只看到一段 backtrace。
+fn open_store(dir: &str) -> config::Store {
+    match config::Store::load(dir) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            std::process::exit(1);
         }
     }
 }

@@ -1,0 +1,37 @@
+{
+	"luci-app-openlist-rs": {
+		"description": "Grant access to the OpenList-rs LuCI app",
+		"read": {
+			"ubus": {
+				"luci.openlistrs": [
+					"status",
+					"core_progress",
+					"config_read",
+					"settings_read",
+					"logs_recent"
+				]
+			}
+		},
+		"write": {
+			"cgi-io": [ "upload" ],
+			"file": {
+				"/tmp/openlist-core-upload-*": [ "write" ]
+			},
+			"ubus": {
+				"luci.openlistrs": [
+					"core_install",
+					"core_reinstall",
+					"core_upload_install",
+					"core_remove",
+					"service_start",
+					"service_stop",
+					"service_restart",
+					"service_enable",
+					"service_disable",
+					"config_save",
+					"settings_save"
+				]
+			}
+		}
+	}
+}

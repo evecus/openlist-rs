@@ -8,11 +8,11 @@
     "build": "vite build"
   },
   "dependencies": {
-    "vue": "^3.5.13",
-    "qrcode-generator": "^1.4.4"
+    "vue": "^3.5.46",
+    "qrcode-generator": "^2.0.4"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^5.2.0",
-    "vite": "^6.0.0"
+    "@vitejs/plugin-vue": "^6.0.11",
+    "vite": "^8.4.0"
   }
 }

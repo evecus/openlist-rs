@@ -100,6 +100,14 @@
             <Icon name="close" :size="16" />
           </button>
         </div>
+        <div v-if="picker.mode === 'copy'" class="picker-account">
+          <label>目标账号：</label>
+          <select :value="picker.accountId" @change="pickerSwitchAccount($event.target.value)">
+            <option v-for="a in accounts" :key="a.id" :value="a.id">
+              {{ a.name }}（{{ a.driver === 'local' ? '本机存储' : a.driver }}）
+            </option>
+          </select>
+        </div>
         <nav class="picker-crumbs">
           <a
             v-for="(c, i) in picker.crumbs"
@@ -156,6 +164,46 @@
         </div>
         <div class="upload-meta">
           {{ t.status === 'error' ? t.error : `${fmtSize(t.loaded)} / ${fmtSize(t.size)}` }}
+        </div>
+      </div>
+    </div>
+
+    <!-- 离线下载任务面板 -->
+    <div v-if="transfers.length" class="upload-panel card">
+      <div class="upload-head">
+        <span>离线下载</span>
+        <button class="btn-icon btn-ghost" title="清除已结束" @click="clearFinishedTransfers">
+          <Icon name="close" :size="14" />
+        </button>
+      </div>
+      <div v-for="t in transfers" :key="t.id" class="upload-item">
+        <div class="upload-name" :title="t.src_dir + '/' + t.name">
+          <Icon :name="t.status === 'error' ? 'alert' : 'download'" :size="14" />
+          {{ t.name }}
+        </div>
+        <div class="upload-bar">
+          <div
+            class="upload-bar-fill"
+            :class="{ done: t.status === 'done', fail: t.status === 'error' }"
+            :style="{ width: transferPct(t) + '%' }"
+          ></div>
+        </div>
+        <div class="upload-meta">
+          <span>{{ t.status === 'error' ? t.error : `${fmtSize(t.transferred)} / ${fmtSize(t.size)} · ${transferStatusText(t.status)}` }}</span>
+          <span class="transfer-actions">
+            <button v-if="t.status === 'running' || t.status === 'paused'" class="btn-icon btn-ghost" :title="t.status === 'paused' ? '继续' : '暂停'" @click="transferPause(t.id)">
+              <Icon :name="t.status === 'paused' ? 'download' : 'edit'" :size="13" />
+            </button>
+            <button v-if="t.status === 'running' || t.status === 'paused'" class="btn-icon btn-ghost" title="取消" @click="transferCancel(t.id)">
+              <Icon name="close" :size="13" />
+            </button>
+            <button v-if="t.status === 'error' || t.status === 'canceled'" class="btn-icon btn-ghost" title="重试" @click="transferRetry(t)">
+              <Icon name="edit" :size="13" />
+            </button>
+            <button class="btn-icon btn-ghost" title="删除记录" @click="transferRemove(t.id)">
+              <Icon name="trash" :size="13" />
+            </button>
+          </span>
         </div>
       </div>
     </div>
@@ -359,9 +407,15 @@ async function addAccount(form) {
       payload.username = form.username
       payload.password = form.password
     }
-    else if (['123pan', 'thunder', 'cloud189'].includes(d)) {
+    else if (['123pan', 'thunder'].includes(d)) {
       payload.username = form.username
       payload.password = form.password
+    }
+    else if (d === 'cloud189') {
+      payload.username = form.username
+      payload.password = form.password
+      payload.access_token = form.access_token || ''
+      payload.refresh_token = form.refresh_token || ''
     } else if (['aliyundrive_open', 'baidu_netdisk'].includes(d)) payload.refresh_token = form.refresh_token
     else if (d === 'pan139') payload.authorization = form.authorization
     else if (d === 'local') payload.root_path = form.root_path
@@ -585,9 +639,15 @@ async function editAccount(form) {
       payload.username = form.username
       payload.password = form.password
     }
-    else if (['123pan', 'thunder', 'cloud189'].includes(d)) {
+    else if (['123pan', 'thunder'].includes(d)) {
       payload.username = form.username
       payload.password = form.password
+    }
+    else if (d === 'cloud189') {
+      payload.username = form.username
+      payload.password = form.password
+      payload.access_token = form.access_token || ''
+      payload.refresh_token = form.refresh_token || ''
     } else if (['aliyundrive_open', 'baidu_netdisk'].includes(d)) payload.refresh_token = form.refresh_token
     else if (d === 'pan139') payload.authorization = form.authorization
     else if (d === 'local') payload.root_path = form.root_path
@@ -1010,22 +1070,34 @@ async function fsRemove(e) {
 }
 
 // ----- 目标目录选择弹窗（移动/复制共用） -----
-const picker = ref({ open: false, mode: 'move', crumbs: [], dirs: [], loading: false, busy: false, entry: null })
+const picker = ref({ open: false, mode: 'move', crumbs: [], dirs: [], loading: false, busy: false, entry: null, accountId: '' })
 
 function fsMove(e) {
-  picker.value = { open: true, mode: 'move', crumbs: [{ fid: '0', name: accounts.value.find((a) => a.id === currentId.value)?.name || '' }], dirs: [], loading: false, busy: false, entry: e }
+  picker.value = { open: true, mode: 'move', accountId: currentId.value, crumbs: [{ fid: '0', name: accounts.value.find((a) => a.id === currentId.value)?.name || '' }], dirs: [], loading: false, busy: false, entry: e }
   pickerLoad('0')
 }
 
 function fsCopy(e) {
-  picker.value = { open: true, mode: 'copy', crumbs: [{ fid: '0', name: accounts.value.find((a) => a.id === currentId.value)?.name || '' }], dirs: [], loading: false, busy: false, entry: e }
+  picker.value = { open: true, mode: 'copy', accountId: currentId.value, crumbs: [{ fid: '0', name: accounts.value.find((a) => a.id === currentId.value)?.name || '' }], dirs: [], loading: false, busy: false, entry: e }
   pickerLoad('0')
+}
+
+// 切换目标账号（复制模式可跨账号选目标；移动仍限同账号）
+function pickerSwitchAccount(id) {
+  const p = picker.value
+  p.accountId = id
+  p.crumbs = [{ fid: '0', name: accounts.value.find((a) => a.id === id)?.name || '' }]
+  pickerLoad('0')
+}
+
+function pickerTargetDriver() {
+  return accounts.value.find((a) => a.id === picker.value.accountId)?.driver || ''
 }
 
 async function pickerLoad(fid) {
   picker.value.loading = true
   try {
-    const b = await api(`/api/files?account=${encodeURIComponent(currentId.value)}&fid=${encodeURIComponent(fid)}`)
+    const b = await api(`/api/files?account=${encodeURIComponent(picker.value.accountId)}&fid=${encodeURIComponent(fid)}`)
     picker.value.dirs = (b.entries || []).filter((x) => x.is_dir)
   } catch (e) {
     picker.value.dirs = []
@@ -1049,16 +1121,30 @@ async function pickerConfirm() {
   const p = picker.value
   if (p.busy) return
   const dst = '/' + p.crumbs.map((c) => c.name).join('/')
-  const endpoint = p.mode === 'move' ? '/api/fs/move' : '/api/fs/copy'
+  const targetDriver = pickerTargetDriver()
+  const crossAccount = p.accountId !== currentId.value
+  const isOffline = p.mode === 'copy' && (targetDriver === 'local' || (crossAccount && targetDriver !== ''))
+
   p.busy = true
   try {
-    await api(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ src_dir: currentPath(), dst_dir: dst, names: [p.entry.name] })
-    })
+    if (isOffline) {
+      // 跨账号/到本地：离线下载任务（服务端代下载）
+      await api('/api/transfer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ src_dir: currentPath(), dst_dir: dst, names: [p.entry.name] })
+      })
+      startTransferPolling()
+    } else {
+      const endpoint = p.mode === 'move' ? '/api/fs/move' : '/api/fs/copy'
+      await api(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ src_dir: currentPath(), dst_dir: dst, names: [p.entry.name] })
+      })
+    }
     p.open = false
-    await listFiles(crumbs.value[crumbs.value.length - 1].fid, true)
+    if (!isOffline) await listFiles(crumbs.value[crumbs.value.length - 1].fid, true)
   } catch (e) {
     fsErr(e)
   } finally {
@@ -1163,7 +1249,67 @@ onMounted(async () => {
   } catch {
     /* 401 时已弹出登录 */
   }
+  startTransferPolling()
 })
+
+// ----- 离线下载任务 -----
+const transfers = ref([])
+let transferTimer = null
+
+function transferPct(t) {
+  if (t.status === 'done') return 100
+  if (!t.size) return t.status === 'running' ? 5 : 100
+  return Math.min(99, Math.round((t.transferred / t.size) * 100))
+}
+
+function transferStatusText(s) {
+  return { running: '下载中', paused: '已暂停', done: '完成', error: '失败', canceled: '已取消' }[s] || s
+}
+
+async function pollTransfers() {
+  try {
+    const b = await api('/api/transfer')
+    transfers.value = b.tasks || []
+    // 有活跃任务时保持 1s 轮询，否则 3s
+    const active = transfers.value.some((t) => t.status === 'running' || t.status === 'paused')
+    scheduleTransferPolling(active ? 1000 : 3000)
+  } catch {
+    scheduleTransferPolling(3000)
+  }
+}
+
+function scheduleTransferPolling(ms) {
+  if (transferTimer) clearTimeout(transferTimer)
+  transferTimer = setTimeout(pollTransfers, ms)
+}
+
+function startTransferPolling() {
+  if (!transferTimer) pollTransfers()
+}
+
+async function transferPause(id) {
+  try { await api(`/api/transfer/${id}/pause`, { method: 'POST' }); await pollTransfers() } catch (e) { fsErr(e) }
+}
+async function transferCancel(id) {
+  try { await api(`/api/transfer/${id}/cancel`, { method: 'POST' }); await pollTransfers() } catch (e) { fsErr(e) }
+}
+async function transferRemove(id) {
+  try { await api(`/api/transfer/${id}`, { method: 'DELETE' }); await pollTransfers() } catch (e) { fsErr(e) }
+}
+async function transferRetry(t) {
+  try {
+    await api('/api/transfer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ src_dir: t.src_dir, dst_dir: t.dst_dir, names: [t.name] })
+    })
+    await pollTransfers()
+  } catch (e) { fsErr(e) }
+}
+function clearFinishedTransfers() {
+  const ids = transfers.value.filter((t) => ['done', 'error', 'canceled'].includes(t.status)).map((t) => t.id)
+  Promise.all(ids.map((id) => api(`/api/transfer/${id}`, { method: 'DELETE' }).catch(() => {}))).then(() => pollTransfers())
+}
 </script>
 
 <style scoped>
@@ -1443,5 +1589,30 @@ onMounted(async () => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.transfer-actions {
+  display: inline-flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.picker-account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ol-border);
+  font-size: 13px;
+}
+.picker-account select {
+  flex: 1;
+  padding: 5px 8px;
+  background: var(--ol-bg);
+  color: var(--ol-text);
+  border: 1px solid var(--ol-border);
+  border-radius: 4px;
 }
 </style>

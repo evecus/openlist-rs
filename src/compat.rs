@@ -1,4 +1,4 @@
-use crate::api::{proxy_stream, sort_entries};
+use crate::api::{proxy_stream, sort_entries, stream_segments};
 use crate::config::{Account, Entry};
 use crate::drivers::PutInput;
 use crate::state::AppState;
@@ -74,7 +74,8 @@ pub(crate) fn client_ua_ip(headers: &axum::http::HeaderMap) -> (Option<&str>, Op
     (ua, ip)
 }
 
-fn normalize_path(p: &str) -> String {
+pub(crate) fn normalize_path(p: &str) -> String {
+
     let mut s = p.trim().to_string();
     if !s.starts_with('/') {
         s.insert(0, '/');
@@ -86,7 +87,7 @@ fn normalize_path(p: &str) -> String {
 }
 
 /// 对齐 Go utils.EncodePath: 按段百分号编码，保留 /
-fn path_encode(p: &str) -> String {
+pub(crate) fn path_encode(p: &str) -> String {
     p.split('/')
         .map(|seg| {
             let mut out = String::new();
@@ -210,7 +211,7 @@ impl AppState {
     }
 
     /// 列目录（含虚拟根：根目录下是各账号文件夹）
-    async fn compat_list_dir(&self, path: &str) -> Result<Vec<Entry>, String> {
+    pub(crate) async fn compat_list_dir(&self, path: &str) -> Result<Vec<Entry>, String> {
         let path = normalize_path(path);
         if path == "/" {
             let accounts: Vec<Account> = self.store.data.lock().unwrap().accounts.clone();
@@ -442,7 +443,7 @@ async fn compat_file(
 
     if server_proxy {
         // 服务器代理模式：流式中转
-        match proxy_stream(&driver, &entry, &headers, disp).await {
+        match proxy_stream(&driver, &entry, &headers, disp, stream_segments(&st)).await {
             Ok(r) => r,
             Err((s, m)) => (s, m).into_response(),
         }
@@ -454,7 +455,7 @@ async fn compat_file(
         {
             Ok(info) if info.proxy => {
                 // 驱动要求代理（直链与请求 UA 绑定，浏览器无法直接访问）
-                match proxy_stream(&driver, &entry, &headers, disp).await {
+                match proxy_stream(&driver, &entry, &headers, disp, stream_segments(&st)).await {
                     Ok(r) => r,
                     Err((s, m)) => (s, m).into_response(),
                 }
@@ -495,7 +496,7 @@ fn compat_ok(data: Value) -> Response {
 }
 
 /// 对齐 Go url.PathUnescape：解码 %XX（不把 '+' 当空格）
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

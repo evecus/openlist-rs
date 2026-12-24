@@ -10,7 +10,11 @@ use axum::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
+
+/// 流式代理默认分段并发数（网段单连接限速，多段并发可叠加带宽）
+const DEFAULT_STREAM_SEGMENTS: u8 = 4;
 
 /// 从 query string 中读取 JSON 字符串并反序列化为 Value。
 /// axum Query 提取器把 URL 参数当纯字符串，所以需要手动 parse。
@@ -242,6 +246,10 @@ pub(crate) struct AddAccountReq {
     // weiyun：登录 cookie
     #[serde(default)]
     cookies: Option<String>,
+    // cloud189：扫码登录复用上面的 access_token / refresh_token 字段
+    // qr_redirect_url 为旧版一次性回调地址（兼容旧配置）
+    #[serde(default)]
+    qr_redirect_url: Option<String>,
     // onedrive：region（global/cn/us/de），root_path 复用上面的字段
     #[serde(default)]
     region: Option<String>,
@@ -648,12 +656,27 @@ pub(crate) async fn add_account(
             })
         }
         "cloud189" | "189" | "tianyi" => {
-            let (u, p) = userpass
-                .ok_or((StatusCode::BAD_REQUEST, "天翼云盘需要账号密码".to_string()))?;
+            let access = req.access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let refresh = req.refresh_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            // 兼容旧配置：qr_redirect_url 一次性已失效，但保留字段避免旧账号崩溃
+            let qr_redirect = req.qr_redirect_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let (u, p) = if access.is_empty() && qr_redirect.is_empty() {
+                userpass
+                    .ok_or((StatusCode::BAD_REQUEST, "天翼云盘需要账号密码（或扫码登录）".to_string()))?
+            } else {
+                // 扫码登录：账号密码可留空，用 token 换取会话
+                (
+                    req.username.clone().unwrap_or_default(),
+                    req.password.clone().unwrap_or_default(),
+                )
+            };
             ("cloud189", Credential::Cloud189 {
                 username: u,
                 password: p,
-                cookie: String::new(),
+                access_token: access.to_string(),
+                refresh_token: refresh.to_string(),
+                qr_redirect_url: qr_redirect.to_string(),
+                cookie: cookie.clone().unwrap_or_default(),
             })
         }
         "local" => {
@@ -1321,10 +1344,14 @@ pub(crate) async fn get_account_secret(
             out["authorization"] = json!(authorization);
             out["drive_type"] = json!(drive_type);
         }
-        Credential::Cloud189 { username, password, .. } => {
+        Credential::Cloud189 { username, password, access_token, refresh_token, qr_redirect_url, cookie } => {
             out["driver"] = json!("cloud189");
             out["username"] = json!(username);
             out["password"] = json!(password);
+            out["access_token"] = json!(access_token);
+            out["refresh_token"] = json!(refresh_token);
+            out["qr_redirect_url"] = json!(qr_redirect_url);
+            out["cookie"] = json!(cookie);
         }
         Credential::Local { root_path, recycle_bin_path, show_hidden, mkdir_perm } => {
             out["driver"] = json!("local");
@@ -1899,6 +1926,903 @@ pub(crate) async fn get_download(
     }
 }
 
+// ---------- 离线下载任务（网盘 → 本机存储） ----------
+
+#[derive(Deserialize)]
+pub(crate) struct TransferReq {
+    #[serde(default)]
+    src_dir: String,
+    #[serde(default)]
+    dst_dir: String,
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+/// POST /api/transfer —— 提交离线下载任务（可多个文件）
+pub(crate) async fn transfer_start(
+    State(st): State<AppState>,
+    Json(req): Json<TransferReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if req.names.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "names 为空".into()));
+    }
+    let mut ids = Vec::new();
+    for name in &req.names {
+        match crate::transfer::start_transfer(
+            st.clone(), req.src_dir.clone(), req.dst_dir.clone(), name.clone(),
+        ).await {
+            Ok(id) => ids.push(id),
+            Err(e) => return Err((StatusCode::BAD_REQUEST, format!("{name}: {e}"))),
+        }
+    }
+    Ok(Json(json!({ "ok": true, "ids": ids })))
+}
+
+/// GET /api/transfer —— 列出所有离线任务
+pub(crate) async fn transfer_list(State(st): State<AppState>) -> Json<Value> {
+    let tasks = crate::transfer::list_tasks(&st).await;
+    Json(json!({ "ok": true, "tasks": tasks }))
+}
+
+/// POST /api/transfer/{id}/cancel —— 取消任务
+pub(crate) async fn transfer_cancel(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    crate::transfer::cancel_task(&st, &id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// POST /api/transfer/{id}/pause —— 暂停/继续切换
+pub(crate) async fn transfer_pause(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let status = crate::transfer::toggle_pause(&st, &id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true, "status": status })))
+}
+
+/// DELETE /api/transfer/{id} —— 删除任务记录
+pub(crate) async fn transfer_remove(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    crate::transfer::remove_task(&st, &id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 从配置读取分段并发数（1-10，默认 4），供各 proxy_stream 调用点使用
+pub(crate) fn stream_segments(st: &AppState) -> u8 {
+    st.store
+        .data
+        .lock()
+        .unwrap()
+        .stream_segments
+        .unwrap_or(DEFAULT_STREAM_SEGMENTS)
+        .clamp(1, 10)
+}
+
+#[cfg(test)]
+mod stream_segment_tests {
+    use super::*;
+
+    /// 测试用：把 Range 头解析成 mock 服务器实际返回的闭区间。
+    fn mock_range(value: &str, len: u64) -> (usize, usize) {
+        let last = len.saturating_sub(1);
+        match parse_byte_range(value) {
+            Some(ByteRange::Closed(s, e)) => (s as usize, e.min(last) as usize),
+            Some(ByteRange::Open(s)) => (s.min(last) as usize, last as usize),
+            Some(ByteRange::Suffix(n)) => (len.saturating_sub(n) as usize, last as usize),
+            None => (0, last as usize),
+        }
+    }
+
+    #[test]
+    fn parse_byte_range_forms() {
+        assert_eq!(
+            parse_byte_range("bytes=0-999"),
+            Some(ByteRange::Closed(0, 999))
+        );
+        assert_eq!(
+            parse_byte_range("bytes=100-199"),
+            Some(ByteRange::Closed(100, 199))
+        );
+        assert_eq!(parse_byte_range(" bytes=0-0 "), Some(ByteRange::Closed(0, 0)));
+        assert_eq!(parse_byte_range("bytes=0-"), Some(ByteRange::Open(0)));
+        assert_eq!(parse_byte_range("bytes=1024-"), Some(ByteRange::Open(1024)));
+        assert_eq!(parse_byte_range("bytes=-65536"), Some(ByteRange::Suffix(65536)));
+    }
+
+    #[test]
+    fn parse_byte_range_rejects_invalid() {
+        assert_eq!(parse_byte_range("bytes=500-100"), None); // start>end
+        assert_eq!(parse_byte_range("bytes=0-1,3-4"), None); // 多区间
+        assert_eq!(parse_byte_range("bytes=-"), None);
+        assert_eq!(parse_byte_range("bytes=-0"), None); // 后缀长度为 0
+        assert_eq!(parse_byte_range("items=0-1"), None); // 非 bytes 单位
+        assert_eq!(parse_byte_range("garbage"), None);
+    }
+
+    #[test]
+    fn resolve_range_from_upstream() {
+        // 开放区间只发 bytes=N-，结束位置必须从 206 的 Content-Range 推出来
+        assert_eq!(
+            resolve_range(
+                Some(&ByteRange::Open(0)),
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 0-4999/5000"),
+                Some(5000),
+            ),
+            Some((0, 4999))
+        );
+        assert_eq!(
+            resolve_range(
+                Some(&ByteRange::Open(1024)),
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 1024-4095/4096"),
+                Some(3072),
+            ),
+            Some((1024, 4095))
+        );
+        assert_eq!(
+            resolve_range(
+                Some(&ByteRange::Open(10)),
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 10-19/20"),
+                Some(10),
+            ),
+            Some((10, 19))
+        );
+        // 服务端忽略 Range 返回 200：仅 bytes=0- 能按整文件处理
+        assert_eq!(
+            resolve_range(Some(&ByteRange::Open(0)), StatusCode::OK, None, Some(4096)),
+            Some((0, 4095))
+        );
+        // 无 Range 的整文件 GET 也要能解析出完整区间（播放器顺序播放常用）
+        assert_eq!(
+            resolve_range(None, StatusCode::OK, None, Some(4096)),
+            Some((0, 4095))
+        );
+        assert_eq!(
+            resolve_range(Some(&ByteRange::Open(10)), StatusCode::OK, None, Some(4096)),
+            None
+        );
+        assert_eq!(parse_content_range("bytes 5-9/10"), Some((5, 9)));
+        assert_eq!(parse_content_range("bytes */10"), None);
+    }
+
+    #[test]
+    fn segment_blocks_cover_range_exactly() {
+        let (start, end) = (100u64, 5 * 1024 * 1024);
+        let total = end - start + 1;
+        for segments in [1u8, 2, 4, 10] {
+            let block = segment_block_size(total, segments);
+            assert!((SEGMENT_BLOCK_MIN..=SEGMENT_BLOCK_MAX).contains(&block));
+            let count = total.div_ceil(block);
+            let mut cur = start;
+            let mut covered = 0u64;
+            for idx in 0..count {
+                let bs = start + idx * block;
+                let be = (bs + block - 1).min(end);
+                assert_eq!(bs, cur, "segments={segments} 块不连续");
+                covered += be - bs + 1;
+                cur = be + 1;
+            }
+            assert_eq!(covered, total, "segments={segments} 未完整覆盖");
+            assert_eq!(cur, end + 1, "segments={segments} 结尾不对");
+        }
+    }
+
+    #[test]
+    fn segment_block_size_adapts() {
+        assert_eq!(segment_block_size(512 * 1024, 4), 128 * 1024);
+        assert_eq!(segment_block_size(2 * 1024 * 1024, 4), 512 * 1024);
+        assert_eq!(segment_block_size(64 * 1024 * 1024, 4), SEGMENT_BLOCK_MAX);
+        assert_eq!(segment_block_size(10 * 1024, 10), SEGMENT_BLOCK_MIN);
+    }
+
+    /// 端到端：起一个支持 Range 的 mock 服务器，验证分段并发拼接的字节
+    /// 与单连接请求完全一致（不重、不漏、不乱序）。
+    #[tokio::test]
+    async fn parallel_segments_match_sequential_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1KB 可识别数据：每个字节 = (index % 251) as u8
+        const DATA_LEN: usize = 1024;
+        let data: Vec<u8> = (0..DATA_LEN).map(|i| (i % 251) as u8).collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_srv = data.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let d = data_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    // 解析 Range: bytes=start-end
+                    let (s, e) = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| {
+                            let after_colon = l.split_once(':').map(|(_, v)| v).unwrap_or("");
+                            Some(mock_range(after_colon.trim(), d.len() as u64))
+                        })
+                        .unwrap_or((0, d.len() - 1));
+                    let (s, e) = (s as usize, (e as usize).min(d.len() - 1));
+                    let body = &d[s..=e];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        body.len(), s, e, d.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/file");
+        let headers: Vec<(String, String)> = vec![];
+        let (start, end) = (100u64, 899u64); // 800 字节区间
+        use futures_util::StreamExt;
+        for segments in [1u8, 2, 3, 4, 7, 10] {
+            let stream = fetch_range_stream(&client, &url, &headers, start, end, segments)
+                .await
+                .expect("分段拉取应成功");
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = stream.collect().await;
+            let got: Vec<u8> = chunks
+                .into_iter()
+                .flat_map(|c| c.expect("流不应出错").to_vec())
+                .collect();
+            let expected = &data[start as usize..=end as usize];
+            assert_eq!(got.len(), expected.len(), "segments={segments} 长度不符");
+            assert_eq!(got.as_slice(), expected, "segments={segments} 字节不符");
+        }
+    }
+
+    /// 大 Range（跨多个 chunk）下的流式拼接正确性：
+    /// 验证段内多 chunk 逐个发送时，按序重组依然不重不漏。
+    #[tokio::test]
+    async fn parallel_segments_multi_chunk_ordering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 64KB 数据（远大于单 chunk），每个字节可识别
+        const DATA_LEN: usize = 65536;
+        let data: Vec<u8> = (0..DATA_LEN).map(|i| (i % 251) as u8).collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_srv = data.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let d = data_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (s, e) = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| {
+                            let after_colon = l.split_once(':').map(|(_, v)| v).unwrap_or("");
+                            Some(mock_range(after_colon.trim(), d.len() as u64))
+                        })
+                        .unwrap_or((0, d.len() - 1));
+                    let (s, e) = (s as usize, (e as usize).min(d.len() - 1));
+                    let body = &d[s..=e];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        body.len(), s, e, d.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    // 分多次写，强制产生多个 chunk
+                    for piece in body.chunks(1024) {
+                        let _ = sock.write_all(piece).await;
+                    }
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/file");
+        let headers: Vec<(String, String)> = vec![];
+        let (start, end) = (0u64, DATA_LEN as u64 - 1); // 整个 64KB
+        use futures_util::StreamExt;
+        for segments in [2u8, 4, 8] {
+            let stream = fetch_range_stream(&client, &url, &headers, start, end, segments)
+                .await
+                .expect("分段拉取应成功");
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = stream.collect().await;
+            assert!(!chunks.is_empty(), "segments={segments} 未产生任何数据");
+            let got: Vec<u8> = chunks
+                .into_iter()
+                .flat_map(|c| c.expect("流不应出错").to_vec())
+                .collect();
+            assert_eq!(got.as_slice(), data.as_slice(), "segments={segments} 大数据拼接不符");
+        }
+    }
+
+    /// 滚动窗口续块：数据量超过首窗（segments 个 1MB 块）时，
+    /// 后续块必须继续拉取，不能只输出首窗就中断。
+    #[tokio::test]
+    async fn parallel_segments_rolling_window_refills() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const DATA_LEN: usize = 5 * 1024 * 1024;
+        let data: Vec<u8> = (0..DATA_LEN).map(|i| (i % 251) as u8).collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_srv = data.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let d = data_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (s, e) = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| {
+                            let after_colon = l.split_once(':').map(|(_, v)| v).unwrap_or("");
+                            Some(mock_range(after_colon.trim(), d.len() as u64))
+                        })
+                        .unwrap_or((0, d.len() - 1));
+                    let body = &d[s..=e];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        body.len(), s, e, d.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/file");
+        let headers: Vec<(String, String)> = vec![];
+        use futures_util::StreamExt;
+        for segments in [2u8, 4] {
+            let stream =
+                fetch_range_stream(&client, &url, &headers, 0, DATA_LEN as u64 - 1, segments)
+                    .await
+                    .expect("分段拉取应成功");
+            let got: Vec<u8> = stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .flat_map(|c| c.expect("流不应出错").to_vec())
+                .collect();
+            assert_eq!(got.len(), DATA_LEN, "segments={segments} 未拉完滚动窗口");
+            assert_eq!(got, data, "segments={segments} 字节不符");
+        }
+    }
+
+    /// 基准：限速 mock 服务器（每连接 ~1MB/s），测不同段数的实际吞吐。
+    /// 用于诊断"按序消费 + 小 channel 缓冲是否把并发卡成串行"。
+    #[tokio::test]
+    async fn bench_segmented_under_per_connection_throttle() {
+        use futures_util::StreamExt;
+        use std::time::Instant;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1MB 数据（足够跨多个 PIECE_SIZE），每连接限速：每 64KB sleep 500ms ≈ 128KB/s
+        const DATA_LEN: usize = 1024 * 1024;
+        let data: Vec<u8> = (0..DATA_LEN).map(|i| (i % 251) as u8).collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_srv = data.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let d = data_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (s, e) = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| {
+                            let after_colon = l.split_once(':').map(|(_, v)| v).unwrap_or("");
+                            Some(mock_range(after_colon.trim(), d.len() as u64))
+                        })
+                        .unwrap_or((0, d.len() - 1));
+                    let (s, e) = (s as usize, (e as usize).min(d.len() - 1));
+                    let body = &d[s..=e];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        body.len(), s, e, d.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    // 限速发送：每 64KB sleep 500ms ≈ 128KB/s
+                    for piece in body.chunks(64 * 1024) {
+                        let _ = sock.write_all(piece).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/file");
+        let headers: Vec<(String, String)> = vec![];
+        let (start, end) = (0u64, DATA_LEN as u64 - 1);
+
+        for segments in [1u8, 2, 4, 8, 10] {
+            let t0 = Instant::now();
+            let stream = fetch_range_stream(&client, &url, &headers, start, end, segments)
+                .await
+                .expect("分段拉取应成功");
+            let total: usize = stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(|c| c.expect("流不应出错").len())
+                .sum();
+            let elapsed = t0.elapsed();
+            let mbps = (total as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+            println!(
+                "[bench] segments={segments:2}  bytes={total}  time={:.3}s  speed={mbps:.2} MB/s",
+                elapsed.as_secs_f64()
+            );
+            assert_eq!(total, DATA_LEN, "segments={segments} 字节数不符");
+        }
+    }
+
+    /// 播放场景基准：模拟播放器连续发小块 Range（每块 BLOCK 字节），
+    /// 对比不同段数的首块延迟（起播速度）与整体吞吐。
+    /// 同时验证开放式 bytes=0- 的行为（当前 parse_byte_range 不支持 → 单连接）。
+    #[tokio::test]
+    async fn bench_playback_small_ranges() {
+        use futures_util::StreamExt;
+        use std::time::Instant;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const DATA_LEN: usize = 4 * 1024 * 1024;
+        const BLOCK: u64 = 512 * 1024; // 播放器典型请求块
+        let data: Vec<u8> = (0..DATA_LEN).map(|i| (i % 251) as u8).collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_srv = data.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let d = data_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (s, e) = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| {
+                            let after_colon = l.split_once(':').map(|(_, v)| v).unwrap_or("");
+                            Some(mock_range(after_colon.trim(), d.len() as u64))
+                        })
+                        .unwrap_or((0, d.len() - 1));
+                    let (s, e) = (s as usize, (e as usize).min(d.len() - 1));
+                    let body = &d[s..=e];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        body.len(), s, e, d.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    for piece in body.chunks(64 * 1024) {
+                        let _ = sock.write_all(piece).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await; // ~1MB/s
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/file");
+        let headers: Vec<(String, String)> = vec![];
+
+        // 模拟播放器：连续请求 8 个 512KB 块
+        for segments in [1u8, 4, 10] {
+            let t_all = Instant::now();
+            let mut first_block: Option<f64> = None;
+            let mut total_bytes = 0usize;
+            let mut block_no = 0;
+            let mut pos = 0u64;
+            while pos < DATA_LEN as u64 {
+                let end = (pos + BLOCK - 1).min(DATA_LEN as u64 - 1);
+                let t0 = Instant::now();
+                let stream = fetch_range_stream(&client, &url, &headers, pos, end, segments)
+                    .await
+                    .expect("分段拉取应成功");
+                let n: usize = stream
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .map(|c| c.expect("流不应出错").len())
+                    .sum();
+                if block_no == 0 {
+                    first_block = Some(t0.elapsed().as_secs_f64());
+                }
+                total_bytes += n;
+                block_no += 1;
+                pos = end + 1;
+            }
+            let all = t_all.elapsed().as_secs_f64();
+            println!(
+                "[playback] segments={segments:2}  first_block={:.3}s  total={:.3}s  speed={:.2} MB/s",
+                first_block.unwrap(), all, (total_bytes as f64 / (1024.0 * 1024.0)) / all
+            );
+            assert_eq!(total_bytes, DATA_LEN, "segments={segments} 字节数不符");
+        }
+
+        // 播放器起播用的开放区间现在可分段
+        assert_eq!(parse_byte_range("bytes=0-"), Some(ByteRange::Open(0)));
+    }
+}
+
+/// GET /api/stream/settings —— 读取流式代理分段并发数（1-10，默认 4）
+pub(crate) async fn get_stream_settings(State(st): State<AppState>) -> Json<Value> {
+    Json(json!({ "segments": stream_segments(&st) }))
+}
+
+/// POST /api/stream/settings —— 设置流式代理分段并发数（1-10）
+pub(crate) async fn update_stream_settings(
+    State(st): State<AppState>,
+    Json(req): Json<StreamSettingsReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let value = req.segments.clamp(1, 10);
+    st.store
+        .update_stream_segments(value)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("保存失败: {e}")))?;
+    Ok(Json(json!({ "ok": true, "segments": value })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StreamSettingsReq {
+    segments: u8,
+}
+
+/// 单一 Range 的三种形式。播放器起播常用开放区间 `bytes=0-`，
+/// 读取 MKV 尾部索引常用后缀区间 `bytes=-65536`，两者都必须支持并发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRange {
+    Closed(u64, u64),
+    Open(u64),
+    Suffix(u64),
+}
+
+/// 解析 `Range: bytes=...`。仅支持单一区间，多区间返回 None 走单连接。
+fn parse_byte_range(range: &str) -> Option<ByteRange> {
+    let spec = range.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (s, e) = spec.split_once('-')?;
+    let (s, e) = (s.trim(), e.trim());
+    if s.is_empty() {
+        let n = e.parse::<u64>().ok()?;
+        return (n > 0).then_some(ByteRange::Suffix(n));
+    }
+    let start = s.parse::<u64>().ok()?;
+    if e.is_empty() {
+        return Some(ByteRange::Open(start));
+    }
+    let end = e.parse::<u64>().ok()?;
+    (start <= end).then_some(ByteRange::Closed(start, end))
+}
+
+/// 解析 206 响应的 `Content-Range: bytes start-end/total` 中的实际闭区间。
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (span, _total) = rest.split_once('/')?;
+    let (s, e) = span.split_once('-')?;
+    let start = s.parse::<u64>().ok()?;
+    let end = e.parse::<u64>().ok()?;
+    (start <= end).then_some((start, end))
+}
+
+/// 把请求的 Range 结合上游响应解析成实际可拉取的闭区间。
+/// `bytes=N-` 的结束位置只能从上游 `Content-Range`（或 200 的 Content-Length）得出。
+fn resolve_range(
+    requested: Option<&ByteRange>,
+    status: StatusCode,
+    content_range: Option<&str>,
+    content_length: Option<u64>,
+) -> Option<(u64, u64)> {
+    if status == StatusCode::PARTIAL_CONTENT {
+        return content_range.and_then(parse_content_range);
+    }
+    if status == StatusCode::OK {
+        let len = content_length?;
+        if len == 0 {
+            return None;
+        }
+        return match requested {
+            None | Some(ByteRange::Open(0)) => Some((0, len - 1)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// 段内发送的固定小块大小。reqwest 的 chunk() 实测可达 ~500KB（TCP buffer 指数增长），
+/// 直接按 chunk 个数做 channel 容量会导致实际内存不可控。统一切成小块后，
+/// 每段 channel 内存有硬上限 = CHUNK_BUF × PIECE_SIZE = 8 × 64KB = 512KB。
+const PIECE_SIZE: usize = 64 * 1024;
+/// 每段 channel 缓冲的小块数量（8 × 64KB = 512KB/段）。
+/// 10 段峰值 ~5MB，OpenWrt 158MB 可用内存下安全。
+const CHUNK_BUF: usize = 8;
+
+/// 单个块请求的目标字节数。小 Range 按段数切小以降低起播延迟，
+/// 大 Range 用 1MB 块减少请求数；最小 128KB，避免无意义的碎片请求。
+const SEGMENT_BLOCK_MIN: u64 = 128 * 1024;
+const SEGMENT_BLOCK_MAX: u64 = 1024 * 1024;
+
+fn segment_block_size(total: u64, segments: u8) -> u64 {
+    let n = u64::from(segments.max(1));
+    total.div_ceil(n).clamp(SEGMENT_BLOCK_MIN, SEGMENT_BLOCK_MAX)
+}
+
+type RangeChunk = Result<bytes::Bytes, std::io::Error>;
+
+/// 启动一个块请求：请求阶段结果通过 oneshot 上报，数据通过有界 channel 边读边发。
+fn spawn_range_task(
+    client: reqwest::Client,
+    url: String,
+    headers: Vec<(String, String)>,
+    seg_start: u64,
+    seg_end: u64,
+) -> (
+    tokio::sync::mpsc::Receiver<RangeChunk>,
+    tokio::sync::oneshot::Receiver<Result<(), String>>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(CHUNK_BUF);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let expected = seg_end - seg_start + 1;
+        let resp: Result<reqwest::Response, String> = async {
+            let mut req = client
+                .get(&url)
+                .header(header::ACCEPT_ENCODING, "identity");
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let resp = req
+                .header(header::RANGE, format!("bytes={seg_start}-{seg_end}"))
+                .send()
+                .await
+                .map_err(|e| format!("分段 {seg_start}-{seg_end} 请求失败: {e}"))?;
+            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(format!(
+                    "分段 {seg_start}-{seg_end} 返回 HTTP {}",
+                    resp.status().as_u16()
+                ));
+            }
+            if let Some(v) = resp.headers().get(header::CONTENT_RANGE) {
+                let v = v.to_str().unwrap_or("");
+                if parse_content_range(v) != Some((seg_start, seg_end)) {
+                    return Err(format!(
+                        "分段 {seg_start}-{seg_end} Content-Range 不符: {v}"
+                    ));
+                }
+            }
+            Ok(resp)
+        }
+        .await;
+
+        let mut resp = match resp {
+            Ok(resp) => {
+                // 首窗会 await ready；后续块的 ready 接收端已丢弃，发送失败不能中止数据
+                let _ = ready_tx.send(Ok(()));
+                resp
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e.clone()));
+                // 后续窗口中的块没有等待 oneshot，错误必须同时送到数据流
+                let _ = tx.send(Err(std::io::Error::other(e))).await;
+                return;
+            }
+        };
+
+        let mut sent = 0u64;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    sent += chunk.len() as u64;
+                    if sent > expected {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!(
+                                "分段 {seg_start}-{seg_end} 超长"
+                            ))))
+                            .await;
+                        return;
+                    }
+                    let mut off = 0;
+                    while off < chunk.len() {
+                        let end = (off + PIECE_SIZE).min(chunk.len());
+                        if tx.send(Ok(chunk.slice(off..end))).await.is_err() {
+                            return; // 客户端断开
+                        }
+                        off = end;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!(
+                            "分段 {seg_start}-{seg_end} 读取失败: {e}"
+                        ))))
+                        .await;
+                    return;
+                }
+            }
+        }
+        if sent != expected {
+            let _ = tx
+                .send(Err(std::io::Error::other(format!(
+                    "分段 {seg_start}-{seg_end} 长度不符: 期望 {expected} 实际 {sent}"
+                ))))
+                .await;
+        }
+    });
+    (rx, ready_rx)
+}
+
+/// 分段并发拉取一个 Range：滚动窗口内最多 `segments` 个块同时下载，按序输出。
+///
+/// 块大小自适应：`总长/段数` 限制在 128KB~1MB。这样播放器发来的
+/// `bytes=0-` 或 512KB 小块也能被拆成多连接并发，而不是退化成单连接。
+///
+/// 错误处理：
+/// 1. 初始窗口握手失败 → 返回 Err，调用方降级单连接；
+/// 2. 后续块失败/长度不符 → 流输出 io::Error（响应已开始，播放器会重发 Range）。
+async fn fetch_range_stream(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    start: u64,
+    end: u64,
+    segments: u8,
+) -> Result<impl futures_util::Stream<Item = RangeChunk>, (StatusCode, String)> {
+    let total = end - start + 1;
+    let block = segment_block_size(total, segments);
+    let block_count = total.div_ceil(block);
+    let window = u64::from(segments.max(1)).min(block_count) as usize;
+
+    let mut queue: VecDeque<tokio::sync::mpsc::Receiver<RangeChunk>> =
+        VecDeque::with_capacity(window);
+    let mut ready_rxs = Vec::with_capacity(window);
+    for block_idx in 0..window as u64 {
+        let seg_start = start + block_idx * block;
+        let seg_end = (seg_start + block - 1).min(end);
+        let (rx, ready_rx) = spawn_range_task(
+            client.clone(),
+            url.to_string(),
+            headers.to_vec(),
+            seg_start,
+            seg_end,
+        );
+        queue.push_back(rx);
+        ready_rxs.push(ready_rx);
+    }
+
+    // 首窗握手：任一请求失败立即返回 Err，让 proxy_stream 降级单连接。
+    for (idx, ready_rx) in ready_rxs.into_iter().enumerate() {
+        match ready_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err((StatusCode::BAD_GATEWAY, e)),
+            Err(_) => {
+                return Err((StatusCode::BAD_GATEWAY, format!("分段 {idx} 任务已取消")));
+            }
+        }
+    }
+
+    struct Window {
+        client: reqwest::Client,
+        url: String,
+        headers: Vec<(String, String)>,
+        start: u64,
+        end: u64,
+        block: u64,
+        block_count: u64,
+        next: u64,
+        queue: VecDeque<tokio::sync::mpsc::Receiver<RangeChunk>>,
+    }
+
+    let state = Window {
+        client: client.clone(),
+        url: url.to_string(),
+        headers: headers.to_vec(),
+        start,
+        end,
+        block,
+        block_count,
+        next: window as u64,
+        queue,
+    };
+
+    Ok(futures_util::stream::unfold(state, |mut st| async move {
+        loop {
+            let item = match st.queue.front_mut() {
+                Some(rx) => rx.recv().await,
+                None => return None,
+            };
+            match item {
+                Some(Ok(bytes)) => return Some((Ok(bytes), st)),
+                Some(Err(e)) => {
+                    st.queue.clear();
+                    st.next = st.block_count;
+                    return Some((Err(e), st));
+                }
+                None => {
+                    st.queue.pop_front();
+                    if st.next < st.block_count {
+                        let seg_start = st.start + st.next * st.block;
+                        let seg_end = (seg_start + st.block - 1).min(st.end);
+                        let (rx, _ready) = spawn_range_task(
+                            st.client.clone(),
+                            st.url.clone(),
+                            st.headers.clone(),
+                            seg_start,
+                            seg_end,
+                        );
+                        st.queue.push_back(rx);
+                        st.next += 1;
+                    }
+                }
+            }
+        }
+    }))
+}
+
+/// fetch_range_stream 的 Body 包装。
+async fn fetch_range_segments(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    start: u64,
+    end: u64,
+    segments: u8,
+) -> Result<Body, (StatusCode, String)> {
+    let stream = fetch_range_stream(client, url, headers, start, end, segments).await?;
+    Ok(Body::from_stream(stream))
+}
+
+/// 手动跟随重定向的共享 Client：复用连接池，分段请求不必反复 TCP/TLS 握手。
+fn proxy_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 /// 共享的流式代理：拉直链 -> 转发 Range -> 回写头 + Content-Disposition
 /// 本机存储例外：local_path 非空时直接从磁盘流式读取，不走 reqwest
 pub(crate) async fn proxy_stream(
@@ -1906,6 +2830,7 @@ pub(crate) async fn proxy_stream(
     e: &Entry,
     headers: &HeaderMap,
     disp: &str,
+    segments: u8,
 ) -> Result<Response, (StatusCode, String)> {
     let (ua, ip) = crate::compat::client_ua_ip(headers);
     let info = driver
@@ -2001,23 +2926,23 @@ pub(crate) async fn proxy_stream(
     // reqwest 默认重定向时会剥离非标准 header（包括自定义 User-Agent），
     // 导致 115 服务器在跳转后返回 403 / 无效响应。
     // 解决方案：禁用自动重定向，手动跟随，每一跳都附带完整自定义头。
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default();
+    let client = proxy_http_client();
 
     // 手动跟随重定向（最多 10 跳），每跳都带上 info.headers
     let range_val = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let range_spec = range_val.as_deref().and_then(parse_byte_range);
     let mut current_url = info.url.clone();
     let mut redirect_count = 0usize;
     let upstream = loop {
         if redirect_count > 10 {
             return Err((StatusCode::BAD_GATEWAY, "重定向次数超限".into()));
         }
-        let mut req = client.get(&current_url);
+        let mut req = client
+            .get(&current_url)
+            .header(header::ACCEPT_ENCODING, "identity");
         for (k, v) in &info.headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -2074,8 +2999,40 @@ pub(crate) async fn proxy_stream(
         format!("{disp}; filename*=UTF-8''{encoded}"),
     );
 
-    let stream = upstream.bytes_stream();
-    let body = Body::from_stream(stream);
+    // 播放器起播常发开放区间 `bytes=0-`，其结束位置要从上游 Content-Range 解析。
+    let actual_range = resolve_range(
+        range_spec.as_ref(),
+        status,
+        upstream
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        upstream
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok()),
+    );
+
+    // 分段并发：segments>1 且区间足够大时，滚动窗口多连接拉取再按序拼接。
+    // 无 Range 的整文件 GET 也分段：mpv 等播放器起播时就是顺序 GET，不分段仍是单连接。
+    let body = match actual_range {
+        Some((rs, re)) if segments > 1 && re - rs + 1 > SEGMENT_BLOCK_MIN => {
+            match fetch_range_segments(client, &current_url, &info.headers, rs, re, segments).await
+            {
+                Ok(b) => {
+                    // 分段已接手，丢掉未消费的原始响应，避免它继续占连接/带宽
+                    drop(upstream);
+                    b
+                }
+                Err(e) => {
+                    eprintln!("[stream] 分段并发失败，降级单连接: {:?}", e);
+                    Body::from_stream(upstream.bytes_stream())
+                }
+            }
+        }
+        _ => Body::from_stream(upstream.bytes_stream()),
+    };
     resp_builder
         .body(body)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("构建响应失败: {e}")))
@@ -2218,7 +3175,7 @@ pub(crate) async fn stream_file(
     } else {
         "attachment"
     };
-    proxy_stream(&driver, &q.to_entry(), &headers, disp).await
+    proxy_stream(&driver, &q.to_entry(), &headers, disp, stream_segments(&st)).await
 }
 
 /// PUT /api/accounts/{id} —— 编辑已有账号（替换凭据 + 名称 + server_proxy）
@@ -2412,12 +3369,27 @@ pub(crate) async fn edit_account(
             })
         }
         "cloud189" | "189" | "tianyi" => {
-            let (u, p) = userpass
-                .ok_or((StatusCode::BAD_REQUEST, "天翼云盘需要账号密码".to_string()))?;
+            let access = req.access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let refresh = req.refresh_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            // 兼容旧配置：qr_redirect_url 一次性已失效，但保留字段避免旧账号崩溃
+            let qr_redirect = req.qr_redirect_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let (u, p) = if access.is_empty() && qr_redirect.is_empty() {
+                userpass
+                    .ok_or((StatusCode::BAD_REQUEST, "天翼云盘需要账号密码（或扫码登录）".to_string()))?
+            } else {
+                // 扫码登录：账号密码可留空，用 token 换取会话
+                (
+                    req.username.clone().unwrap_or_default(),
+                    req.password.clone().unwrap_or_default(),
+                )
+            };
             ("cloud189", Credential::Cloud189 {
                 username: u,
                 password: p,
-                cookie: String::new(),
+                access_token: access.to_string(),
+                refresh_token: refresh.to_string(),
+                qr_redirect_url: qr_redirect.to_string(),
+                cookie: cookie.clone().unwrap_or_default(),
             })
         }
         "local" => {
@@ -3002,6 +3974,95 @@ pub(crate) async fn patch_account_enabled(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("保存配置失败: {e}")))?;
     }
     Ok(Json(json!({ "id": id, "enabled": req.enabled })))
+}
+
+// ============================================================================
+// 天翼云盘（189）扫码登录（对齐 Go 版 189pc 的 getUUID / qrcodeLoginState）
+// 两段式：qr-begin 返回二维码内容 + token，qr-poll 轮询扫码结果并返回 redirectUrl。
+// ============================================================================
+
+const CLOUD189_QR_TTL_SECS: u64 = 5 * 60;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// POST /api/cloud189/qr-begin —— 获取扫码二维码
+pub(crate) async fn cloud189_qr_begin(
+    State(st): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let session = crate::drivers::cloud189_qr::QrSession::begin()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let token = uuid::Uuid::new_v4().to_string();
+    {
+        let mut map = st.cloud189_qr_sessions.lock().unwrap();
+        // 顺手清理过期会话
+        let now = now_secs();
+        map.retain(|_, (_, created)| now.saturating_sub(*created) < CLOUD189_QR_TTL_SECS);
+        map.insert(token.clone(), (Arc::new(session), now));
+    }
+    let qr_data = map_qr_data(&st, &token).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "扫码会话丢失".to_string(),
+        )
+    })?;
+    Ok(Json(json!({
+        "qr_data": qr_data,
+        "qr_token": token,
+    })))
+}
+
+fn map_qr_data(st: &AppState, token: &str) -> Option<String> {
+    let map = st.cloud189_qr_sessions.lock().unwrap();
+    map.get(token).map(|(s, _)| s.qr_data().to_string())
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Cloud189QrPollReq {
+    qr_token: String,
+}
+
+/// POST /api/cloud189/qr-poll —— 轮询扫码状态
+/// pending=等待扫码/确认；ok=成功并返回 redirect_url；expired/失败返回错误
+pub(crate) async fn cloud189_qr_poll(
+    State(st): State<AppState>,
+    Json(req): Json<Cloud189QrPollReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let session = {
+        let map = st.cloud189_qr_sessions.lock().unwrap();
+        match map.get(&req.qr_token) {
+            Some((s, created)) if now_secs().saturating_sub(*created) < CLOUD189_QR_TTL_SECS => {
+                s.clone()
+            }
+            _ => return Err((StatusCode::GONE, "二维码已过期，请刷新后重试".into())),
+        }
+    };
+    match session.check_state().await {
+        Ok(None) => Ok(Json(json!({ "status": "pending" }))),
+        Ok(Some(tokens)) => {
+            st.cloud189_qr_sessions
+                .lock()
+                .unwrap()
+                .remove(&req.qr_token);
+            Ok(Json(json!({
+                "status": "ok",
+                "access_token": tokens.access_token,
+                "refresh_token": tokens.refresh_token,
+            })))
+        }
+        Err(e) => {
+            st.cloud189_qr_sessions
+                .lock()
+                .unwrap()
+                .remove(&req.qr_token);
+            Err((StatusCode::BAD_GATEWAY, e))
+        }
+    }
 }
 
 // ============================================================================

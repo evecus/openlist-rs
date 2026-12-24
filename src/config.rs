@@ -146,10 +146,18 @@ pub enum Credential {
         #[serde(default = "default_yun139_type")]
         drive_type: String,
     },
-    /// 天翼云盘（189，账号密码登录）
+    /// 天翼云盘（189，账号密码登录或扫码登录）
     Cloud189 {
         username: String,
         password: String,
+        /// 扫码登录得到的长期凭据（PC 体系 token，对齐 Go 189pc）
+        #[serde(default)]
+        access_token: String,
+        #[serde(default)]
+        refresh_token: String,
+        /// 旧版扫码保存的一次性回调地址（已废弃，仅兼容旧配置；下次保存会被 token 取代）
+        #[serde(default)]
+        qr_redirect_url: String,
         /// 需要验证码时可手工填充登录后的 cookie（填写后优先用 cookie 登录）
         #[serde(default)]
         cookie: String,
@@ -836,6 +844,10 @@ pub struct Config {
     /// 面板登录密码（None/空 = 首次启动时随机生成并打印到终端）
     #[serde(default)]
     pub web_pass: Option<String>,
+    /// 流式代理的分段并发数（1-10，默认 4）。
+    /// 网盘 CDN 常对单连接限速，多段并发可叠加带宽；0/None 表示默认 4。
+    #[serde(default)]
+    pub stream_segments: Option<u8>,
 }
 
 /// 文件条目（驱动无关的统一模型）
@@ -887,15 +899,36 @@ pub struct Store {
 impl Store {
     /// 打开数据目录：数据库 openlist.redb、密钥文件 openlist.key（缺失则自动生成）
     /// 库中无数据且目录存在旧版 config.json 时自动导入一次
-    pub fn load(dir: &str) -> Self {
-        let dir = PathBuf::from(dir);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            panic!("无法创建数据目录 {}: {e}", dir.display());
+    ///
+    /// 返回 `Err` 而非 panic：CLI 子命令在服务运行时需要给出可操作的提示。
+    pub fn load(dir: &str) -> Result<Self, String> {
+        let dir = PathBuf::from(dir.trim());
+        if dir.as_os_str().is_empty() {
+            return Err("数据目录不能为空".to_string());
         }
-        let key = load_or_create_key(&dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return Err(format!("无法创建数据目录 {}: {e}", dir.display()));
+        }
+        if detect_ephemeral(&dir) {
+            eprintln!(
+                "警告: 数据目录 {} 位于 tmpfs 等易失文件系统（OpenWrt 上 /var 即 /tmp），\n\
+                 重启后账号与密码全部丢失，且每次启动都会重新生成随机密码。\n\
+                 请改用持久目录，如 /etc/openlist-rs（详见 README「数据目录必须持久」）。",
+                dir.display()
+            );
+        }
+        let key = load_or_create_key(&dir)?;
         let db_path = dir.join("openlist.redb");
-        let db = Database::create(&db_path)
-            .unwrap_or_else(|e| panic!("无法打开数据库 {}: {e}", db_path.display()));
+        // redb 独占加锁：服务运行期间再次打开同一数据库会失败
+        let db = Database::create(&db_path).map_err(|e| match e {
+            redb::DatabaseError::DatabaseAlreadyOpen => format!(
+                "{} 正被运行中的 openlist-rs 占用，请先停止服务再执行本命令：\n\
+                 \x20 service openlist-rs stop\n\
+                 执行完再启动：service openlist-rs start",
+                db_path.display()
+            ),
+            other => format!("无法打开数据库 {}: {other}", db_path.display()),
+        })?;
 
         let raw: Option<Vec<u8>> = (|| {
             let txn = db.begin_read().ok()?;
@@ -904,24 +937,25 @@ impl Store {
         })();
 
         let data = match raw {
-            Some(blob) => match decrypt(&key, &blob).and_then(|plain| {
-                serde_json::from_slice::<Config>(&plain)
-                    .map_err(|e| format!("JSON 解析失败: {e}"))
-            }) {
-                Ok(cfg) => cfg,
-                Err(e) => panic!(
-                    "数据库读取失败（{e}）：密钥文件可能与数据库不匹配，或数据已损坏: {}",
-                    db_path.display()
-                ),
-            },
+            Some(blob) => decrypt(&key, &blob)
+                .and_then(|plain| {
+                    serde_json::from_slice::<Config>(&plain)
+                        .map_err(|e| format!("JSON 解析失败: {e}"))
+                })
+                .map_err(|e| {
+                    format!(
+                        "数据库读取失败（{e}）：密钥文件可能与数据库不匹配，或数据已损坏: {}",
+                        db_path.display()
+                    )
+                })?,
             None => import_legacy(&dir).unwrap_or_default(),
         };
 
-        Store {
+        Ok(Store {
             db,
             key,
             data: Mutex::new(data),
-        }
+        })
     }
 
     pub fn save(&self, cfg: &Config) -> std::io::Result<()> {
@@ -945,6 +979,13 @@ impl Store {
             f(&mut acc.cred);
             let _ = self.save(&data);
         }
+    }
+
+    /// 更新流式代理分段并发数（1-10），加密持久化到数据库
+    pub fn update_stream_segments(&self, value: u8) -> std::io::Result<()> {
+        let mut data = self.data.lock().unwrap();
+        data.stream_segments = Some(value.clamp(1, 10));
+        self.save(&data)
     }
 
     /// 更新面板登录账号/密码（None 表示保持该项不变），加密持久化到数据库
@@ -993,6 +1034,47 @@ fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }
 
+/// 数据目录是否位于易失文件系统（重启后内容全部丢失）。
+///
+/// OpenWrt / ImmortalWrt 上 `/var` 是指向 `/tmp` 的符号链接，因此必须先解析
+/// 真实路径再比对挂载表；落在 tmpfs / ramfs 上即视为易失。
+fn detect_ephemeral(path: &Path) -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        // 非 Linux 或读不到挂载表：按持久处理，避免误报
+        return false;
+    };
+    let target = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    ephemeral_for_mounts(&mounts, &target)
+}
+
+/// 按挂载表判断路径是否易失；挂载表中没有覆盖该路径的条目时按持久处理。
+///
+/// 取**最长匹配**的挂载点决定文件系统类型：嵌套挂载时更具体的挂载点才是真正
+/// 存放数据的那个。例如无盘启动下 `tmpfs /` 覆盖一切，但 `/overlay` 是真实 flash，
+/// 位于 `/overlay` 之下的目录必须判定为持久。
+fn ephemeral_for_mounts(mounts: &str, target: &str) -> bool {
+    let mut best: Option<(usize, &str)> = None;
+    for line in mounts.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(_dev), Some(mount), Some(fstype)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let covered = mount == "/"
+            || target == mount
+            || target
+                .strip_prefix(mount)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if covered && best.map(|(len, _)| mount.len() > len).unwrap_or(true) {
+            best = Some((mount.len(), fstype));
+        }
+    }
+    best.is_some_and(|(_, fstype)| matches!(fstype, "tmpfs" | "ramfs"))
+}
+
 fn encrypt(key: &[u8; KEY_LEN], plain: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = Aes256Gcm::new(key.into());
     let mut nonce = [0u8; NONCE_LEN];
@@ -1017,16 +1099,16 @@ fn decrypt(key: &[u8; KEY_LEN], blob: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// 读取 openlist.key；不存在则生成随机 32 字节密钥并写回（Unix 下权限 0600）
-fn load_or_create_key(dir: &Path) -> [u8; KEY_LEN] {
+fn load_or_create_key(dir: &Path) -> Result<[u8; KEY_LEN], String> {
     let path = dir.join("openlist.key");
     if path.exists() {
         let s = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("无法读取密钥文件 {}: {e}", path.display()));
+            .map_err(|e| format!("无法读取密钥文件 {}: {e}", path.display()))?;
         let bytes = hex::decode(s.trim())
-            .unwrap_or_else(|e| panic!("密钥文件 {} 不是合法 hex: {e}", path.display()));
+            .map_err(|e| format!("密钥文件 {} 不是合法 hex: {e}", path.display()))?;
         bytes
             .try_into()
-            .unwrap_or_else(|_| panic!("密钥文件 {} 长度错误（需 64 位 hex 字符）", path.display()))
+            .map_err(|_| format!("密钥文件 {} 长度错误（需 64 位 hex 字符）", path.display()))
     } else {
         let mut key = [0u8; KEY_LEN];
         rand::thread_rng().fill_bytes(&mut key);
@@ -1039,12 +1121,12 @@ fn load_or_create_key(dir: &Path) -> [u8; KEY_LEN] {
         }
         let mut f = opts
             .open(&path)
-            .unwrap_or_else(|e| panic!("无法创建密钥文件 {}: {e}", path.display()));
+            .map_err(|e| format!("无法创建密钥文件 {}: {e}", path.display()))?;
         use std::io::Write;
         f.write_all(hex::encode(key).as_bytes())
-            .unwrap_or_else(|e| panic!("无法写入密钥文件 {}: {e}", path.display()));
+            .map_err(|e| format!("无法写入密钥文件 {}: {e}", path.display()))?;
         println!("已生成加密密钥文件: {}", path.display());
-        key
+        Ok(key)
     }
 }
 
@@ -1065,5 +1147,48 @@ fn import_legacy(dir: &Path) -> Option<Config> {
             eprintln!("旧版 config.json 解析失败，已忽略: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ephemeral_for_mounts;
+
+    /// 取自 ImmortalWrt（UBI + overlayfs）的真实挂载表
+    const OPENWRT_MOUNTS: &str = "\
+tmpfs /tmp tmpfs rw,nosuid,noatime 0 0
+/dev/ubi0_2 /overlay ubifs rw,noatime 0 0
+overlayfs:/overlay / overlay rw,noatime 0 0
+tmpfs /dev tmpfs rw,nosuid 0 0
+devpts /dev/pts devpts rw,nosuid 0 0
+/dev/sda1 /mnt/sdb1 exfat rw,relatime 0 0
+";
+
+    /// 无盘启动：根就是 tmpfs，只有 /overlay 落到真实 flash
+    const TMPFS_ROOT_MOUNTS: &str = "tmpfs / tmpfs rw 0 0\n/dev/ubi0_2 /overlay ubifs rw 0 0";
+
+    #[test]
+    fn openwrt_tmpfs_dir_is_ephemeral_and_etc_is_not() {
+        // 旧默认值 /var/lib/openlist-rs：/var 是 /tmp 的符号链接，解析后命中 tmpfs
+        assert!(ephemeral_for_mounts(OPENWRT_MOUNTS, "/tmp/lib/openlist-rs"));
+        // 新默认值 /etc/openlist-rs：最长覆盖挂载点是 / overlay（ubifs），持久
+        assert!(!ephemeral_for_mounts(OPENWRT_MOUNTS, "/etc/openlist-rs"));
+        // USB 挂载同样持久
+        assert!(!ephemeral_for_mounts(OPENWRT_MOUNTS, "/mnt/sdb1/openlist-rs"));
+    }
+
+    #[test]
+    fn longest_matching_mount_decides_type() {
+        // /dev 是 tmpfs，但更长的 /dev/pts 是 devpts：必须取最长匹配
+        assert!(!ephemeral_for_mounts(OPENWRT_MOUNTS, "/dev/pts"));
+        assert!(ephemeral_for_mounts(OPENWRT_MOUNTS, "/dev/shm"));
+        // 前缀匹配要落在路径分隔符上，/tmpx 不属于 /tmp
+        assert!(!ephemeral_for_mounts(OPENWRT_MOUNTS, "/tmpx/data"));
+    }
+
+    #[test]
+    fn tmpfs_root_is_ephemeral_but_real_mount_is_not() {
+        assert!(ephemeral_for_mounts(TMPFS_ROOT_MOUNTS, "/etc/openlist-rs"));
+        assert!(!ephemeral_for_mounts(TMPFS_ROOT_MOUNTS, "/overlay/upper/etc"));
     }
 }

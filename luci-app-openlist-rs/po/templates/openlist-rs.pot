@@ -1,0 +1,342 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "A number from 1 to 65535."
+msgstr ""
+
+msgid "A token is currently configured. Enter a new value to replace it."
+msgstr ""
+
+msgid "Actions"
+msgstr ""
+
+msgid "Another core operation is still running."
+msgstr ""
+
+msgid "Applying service action..."
+msgstr ""
+
+msgid "Binary path"
+msgstr ""
+
+msgid "Cancel"
+msgstr ""
+
+msgid "Clear"
+msgstr ""
+
+msgid "Clear configured GitHub token"
+msgstr ""
+
+msgid "Clear configured download mirror"
+msgstr ""
+
+msgid "Clear configured download proxy"
+msgstr ""
+
+msgid "Configuration"
+msgstr ""
+
+msgid "Configuration saved."
+msgstr ""
+
+msgid "Configure the release source, download options and logging for the LuCI app."
+msgstr ""
+
+msgid "Confirm"
+msgstr ""
+
+msgid "Contains openlist.redb and openlist.key. Keep both files together when backing up."
+msgstr ""
+
+msgid "Control the OpenWrt init service for OpenList-rs."
+msgstr ""
+
+msgid "Core"
+msgstr ""
+
+msgid "Core Status"
+msgstr ""
+
+msgid "Core operation completed."
+msgstr ""
+
+msgid "Core operation failed"
+msgstr ""
+
+msgid "Core repository"
+msgstr ""
+
+msgid "Current WebUI URL"
+msgstr ""
+
+msgid "Data directory"
+msgstr ""
+
+msgid "Delete data directory"
+msgstr ""
+
+msgid "Disable"
+msgstr ""
+
+msgid "Download mirror"
+msgstr ""
+
+msgid "Download proxy"
+msgstr ""
+
+msgid "Enable"
+msgstr ""
+
+msgid "Error"
+msgstr ""
+
+msgid "Example: http://127.0.0.1:7890"
+msgstr ""
+
+msgid "Example: https://ghfast.top/"
+msgstr ""
+
+msgid "Failed to save configuration"
+msgstr ""
+
+msgid "Failed to save settings"
+msgstr ""
+
+msgid "Format: http://host:port, https://host:port, socks5://host:port or socks5h://host:port. Use http://user:pass@host:port when authentication is required. curl must be installed to use a download proxy."
+msgstr ""
+
+msgid "GitHub token"
+msgstr ""
+
+msgid "Install Core"
+msgstr ""
+
+msgid "Install or repair the OpenList-rs single-file binary."
+msgstr ""
+
+msgid "Install the OpenList-rs core before opening WebUI."
+msgstr ""
+
+msgid "Install the OpenList-rs core before using service controls."
+msgstr ""
+
+msgid "Installed"
+msgstr ""
+
+msgid "Installing OpenList-rs core..."
+msgstr ""
+
+msgid "Installing uploaded OpenList-rs core..."
+msgstr ""
+
+msgid "Listen address"
+msgstr ""
+
+msgid "Listen address, port and data directory are required."
+msgstr ""
+
+msgid "Logs"
+msgstr ""
+
+msgid "LuCI downloads a musl release archive from GitHub Releases and verifies its SHA256 digest. You can also upload an official archive or a single openlist-rs binary for offline installation."
+msgstr ""
+
+msgid "Manage the OpenList-rs runtime, service, configuration and logs from LuCI."
+msgstr ""
+
+msgid "No"
+msgstr ""
+
+msgid "Not available"
+msgstr ""
+
+msgid "Not installed"
+msgstr ""
+
+msgid "Open WebUI"
+msgstr ""
+
+msgid "OpenList-rs"
+msgstr ""
+
+msgid "OpenList-rs Configuration"
+msgstr ""
+
+msgid "OpenList-rs Core"
+msgstr ""
+
+msgid "OpenList-rs Logs"
+msgstr ""
+
+msgid "OpenList-rs Settings"
+msgstr ""
+
+msgid "OpenList-rs is already disabled on boot."
+msgstr ""
+
+msgid "OpenList-rs is already enabled on boot."
+msgstr ""
+
+msgid "OpenList-rs is already running."
+msgstr ""
+
+msgid "OpenList-rs is already stopped."
+msgstr ""
+
+msgid "Optional URL prefix for GitHub download acceleration, e.g. https://ghfast.top/ . Release archives are fetched through this prefix while SHA256 checksums always come from GitHub directly."
+msgstr ""
+
+msgid "Optional. The token is never shown after saving."
+msgstr ""
+
+msgid "Overview"
+msgstr ""
+
+msgid "Pause"
+msgstr ""
+
+msgid "Port"
+msgstr ""
+
+msgid "Refresh"
+msgstr ""
+
+msgid "Release tag"
+msgstr ""
+
+msgid "Remove Core"
+msgstr ""
+
+msgid "Remove OpenList-rs Core"
+msgstr ""
+
+msgid "Remove the OpenList-rs core binary from this device."
+msgstr ""
+
+msgid "Removing OpenList-rs core..."
+msgstr ""
+
+msgid "Repair Reinstall"
+msgstr ""
+
+msgid "Repair reinstalling OpenList-rs core..."
+msgstr ""
+
+msgid "Restart"
+msgstr ""
+
+msgid "Resume"
+msgstr ""
+
+msgid "Running"
+msgstr ""
+
+msgid "Runtime settings are passed to openlist-rs as -a, -p and -d command line options."
+msgstr ""
+
+msgid "Save"
+msgstr ""
+
+msgid "Save & Restart"
+msgstr ""
+
+msgid "Save Settings"
+msgstr ""
+
+msgid "Saving and restarting service..."
+msgstr ""
+
+msgid "Saving configuration..."
+msgstr ""
+
+msgid "Saving settings..."
+msgstr ""
+
+msgid "Service"
+msgstr ""
+
+msgid "Service action completed."
+msgstr ""
+
+msgid "Service action failed"
+msgstr ""
+
+msgid "Service status"
+msgstr ""
+
+msgid "Settings"
+msgstr ""
+
+msgid "Settings are preserved. Data directory is only removed when selected below."
+msgstr ""
+
+msgid "Settings saved."
+msgstr ""
+
+msgid "Start"
+msgstr ""
+
+msgid "Start on boot"
+msgstr ""
+
+msgid "Start the OpenList-rs service before opening WebUI."
+msgstr ""
+
+msgid "Starting core operation..."
+msgstr ""
+
+msgid "Stop"
+msgstr ""
+
+msgid "Stopped"
+msgstr ""
+
+msgid "Target"
+msgstr ""
+
+msgid "Unable to query OpenList-rs status"
+msgstr ""
+
+msgid "Upload Core"
+msgstr ""
+
+msgid "Upload has been cancelled"
+msgstr ""
+
+msgid "Use 0.0.0.0 to listen on all interfaces, or 127.0.0.1 for local access only."
+msgstr ""
+
+msgid "Version"
+msgstr ""
+
+msgid "View recent OpenList-rs entries from OpenWrt logread."
+msgstr ""
+
+msgid "WebUI"
+msgstr ""
+
+msgid "WebUI is not available"
+msgstr ""
+
+msgid "WebUI listens on loopback only. Configure a LAN-reachable listen address, or use an SSH tunnel."
+msgstr ""
+
+msgid "When disabled, the LuCI log page no longer shows new runtime logs. Restart OpenList-rs after changing this setting."
+msgstr ""
+
+msgid "Write to system log"
+msgstr ""
+
+msgid "Yes"
+msgstr ""
+
+msgid "latest"
+msgstr ""

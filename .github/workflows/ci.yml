@@ -12,20 +12,18 @@ jobs:
     name: build frontend
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+      - uses: extractions/setup-just@v4
 
       - name: Build frontend
-        working-directory: web
-        run: |
-          npm install --no-audit --no-fund
-          npm run build
+        run: just web
 
       - name: Upload web/dist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: web-dist
           path: web/dist
@@ -36,10 +34,10 @@ jobs:
     needs: frontend
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download web/dist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: web-dist
           path: web/dist
@@ -47,6 +45,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: extractions/setup-just@v4
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -54,7 +53,7 @@ jobs:
           shared-key: ci
 
       - name: cargo clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: just check --locked --all-targets -- -D warnings
 
   # Job 3:单元测试(驱动内的纯函数测试:m115 加密、时间解析等)
   test:
@@ -62,15 +61,16 @@ jobs:
     needs: frontend
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download web/dist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: web-dist
           path: web/dist
 
       - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v4
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -78,4 +78,39 @@ jobs:
           shared-key: ci
 
       - name: cargo test
-        run: cargo test --locked
+        run: just test --locked
+
+  # LuCI 插件：静态检查 + ipk/apk 打包集成检查（不依赖前端与 Rust 构建）
+  luci:
+    name: luci checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: luci-app-openlist-rs
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: LuCI static checks
+        run: scripts/check.sh
+
+      - name: Build LuCI packages
+        env:
+          OPENLIST_CORE_REPOSITORY: ${{ github.repository }}
+          OPENLIST_MAINTAINER: ${{ github.actor }}
+        run: scripts/build-luci-package.sh 0.1.0 dist
+
+      - name: LuCI integration checks
+        env:
+          OPENLIST_CORE_REPOSITORY: ${{ github.repository }}
+        run: scripts/integration-check.sh
+
+      - name: Upload LuCI packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: luci-app-openlist-rs-packages
+          path: luci-app-openlist-rs/dist/*
+          retention-days: 7

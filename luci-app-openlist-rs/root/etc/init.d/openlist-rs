@@ -1,0 +1,49 @@
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=90
+STOP=10
+
+PROG="/usr/bin/openlist-rs"
+DEFAULT_ADDR="0.0.0.0"
+DEFAULT_PORT="5244"
+# 数据目录必须位于持久文件系统。OpenWrt 上 /var -> /tmp 是 tmpfs，
+# 旧默认值 /var/lib/openlist-rs 会在每次重启后清空，导致面板密码被重新随机生成。
+DEFAULT_DATA_DIR="/etc/openlist-rs"
+
+load_openlist_settings() {
+	config_load openlist-rs
+	config_get LISTEN_ADDR main addr "$DEFAULT_ADDR"
+	config_get LISTEN_PORT main port "$DEFAULT_PORT"
+	config_get DATA_DIR main data_dir "$DEFAULT_DATA_DIR"
+	config_get_bool LOG_SYSLOG main log_syslog 1
+}
+
+start_service() {
+	load_openlist_settings
+
+	if [ ! -x "$PROG" ]; then
+		echo "openlist-rs binary not found or not executable: $PROG" >&2
+		return 1
+	fi
+
+	case "$LISTEN_PORT" in
+		''|*[!0-9]*)
+			echo "invalid openlist-rs port: $LISTEN_PORT" >&2
+			return 1
+			;;
+	esac
+	[ "$LISTEN_PORT" -ge 1 ] 2>/dev/null && [ "$LISTEN_PORT" -le 65535 ] 2>/dev/null || {
+		echo "invalid openlist-rs port: $LISTEN_PORT" >&2
+		return 1
+	}
+
+	mkdir -p "$DATA_DIR" || return 1
+
+	procd_open_instance
+	procd_set_param command "$PROG" -a "$LISTEN_ADDR" -p "$LISTEN_PORT" -d "$DATA_DIR"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout "$LOG_SYSLOG"
+	procd_set_param stderr "$LOG_SYSLOG"
+	procd_close_instance
+}

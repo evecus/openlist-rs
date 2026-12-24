@@ -56,6 +56,40 @@
         </div>
       </div>
     </section>
+
+    <!-- 播放加速卡片：流式代理分段并发数 -->
+    <section class="card panel">
+      <div class="panel-head">
+        <Icon name="download" :size="18" />
+        <h2>播放加速</h2>
+      </div>
+      <div class="panel-body">
+        <div class="settings-form">
+          <div class="field">
+            <label>分段并发数（1-10，默认 4）</label>
+            <input
+              class="input"
+              type="number"
+              min="1"
+              max="10"
+              v-model.number="segments"
+              placeholder="4"
+            />
+          </div>
+          <div v-if="streamError" class="alert alert-error">{{ streamError }}</div>
+          <div v-if="streamSaved" class="alert alert-success">已保存</div>
+          <div class="settings-actions">
+            <button class="btn add-btn" :disabled="streamSaving" @click="saveStream">
+              <span v-if="streamSaving" class="spin loader-sm"></span>
+              {{ streamSaving ? '保存中…' : '保存分段设置' }}
+            </button>
+          </div>
+          <p class="hint-text">
+            网盘通常对单连接限速，多段并发可叠加带宽改善播放。数值越大越快，但过高可能触发网盘风控；设为 1 则关闭并发（单连接）。
+          </p>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -71,6 +105,11 @@ const confirm = ref('')
 const error = ref('')
 const saving = ref(false)
 
+const segments = ref(4)
+const streamError = ref('')
+const streamSaved = ref(false)
+const streamSaving = ref(false)
+
 onMounted(async () => {
   try {
     const r = await fetch('/api/web/user')
@@ -79,7 +118,40 @@ onMounted(async () => {
       username.value = b.username || ''
     }
   } catch (_) {}
+  try {
+    const r = await fetch('/api/stream/settings')
+    if (r.ok) {
+      const b = await r.json()
+      segments.value = b.segments || 4
+    }
+  } catch (_) {}
 })
+
+async function saveStream() {
+  streamError.value = ''
+  streamSaved.value = false
+  let n = Number(segments.value)
+  if (!Number.isInteger(n) || n < 1 || n > 10) {
+    streamError.value = '分段数需为 1-10 的整数'
+    return
+  }
+  streamSaving.value = true
+  try {
+    const r = await fetch('/api/stream/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ segments: n })
+    })
+    const b = await r.json().catch(() => ({}))
+    if (!r.ok) throw new Error(b.error || '保存失败')
+    segments.value = b.segments ?? n
+    streamSaved.value = true
+  } catch (e) {
+    streamError.value = e.message
+  } finally {
+    streamSaving.value = false
+  }
+}
 
 async function save() {
   error.value = ''

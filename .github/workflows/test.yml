@@ -21,17 +21,13 @@ jobs:
             target: aarch64-unknown-linux-musl
             artifact: openlist-rs-linux-arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      # 1. 前端构建（产物 web/dist 由 rust-embed 在编译期嵌入）
-      - uses: actions/setup-node@v4
+      # 1. 前端工具链（构建由 justfile 统一编排）
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Build frontend
-        working-directory: web
-        run: |
-          npm install --no-audit --no-fund
-          npm run build
+      - uses: extractions/setup-just@v4
 
       # 2. Rust 工具链（原生架构，无需交叉工具链）
       - uses: dtolnay/rust-toolchain@stable
@@ -60,9 +56,9 @@ jobs:
           key: ${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ matrix.target }}-cargo-
 
-      # 4. 编译（rustls TLS，无 openssl 依赖）
+      # 4. 编译：justfile 统一编排「前端构建 → 后端编译」（rustls TLS，无 openssl 依赖）
       - name: Build release
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: just release --locked --target ${{ matrix.target }}
 
       # 5. 打包并发布
       - name: Package

@@ -1,0 +1,344 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-openlist-rs\n"
+"PO-Revision-Date: 2026-11-28 00:00+0000\n"
+"Last-Translator: OpenList-rs contributors\n"
+"Language-Team: Chinese Simplified\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "A number from 1 to 65535."
+msgstr "1 到 65535 之间的数字。"
+
+msgid "A token is currently configured. Enter a new value to replace it."
+msgstr "当前已配置 Token。输入新值可替换现有 Token。"
+
+msgid "Actions"
+msgstr "操作"
+
+msgid "Another core operation is still running."
+msgstr "另一个内核操作仍在进行中。"
+
+msgid "Applying service action..."
+msgstr "正在执行服务操作..."
+
+msgid "Binary path"
+msgstr "二进制路径"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Clear"
+msgstr "清空"
+
+msgid "Clear configured GitHub token"
+msgstr "清除已配置的 GitHub Token"
+
+msgid "Clear configured download mirror"
+msgstr "清除已配置的下载镜像"
+
+msgid "Clear configured download proxy"
+msgstr "清除已配置的下载代理"
+
+msgid "Configuration"
+msgstr "配置"
+
+msgid "Configuration saved."
+msgstr "配置已保存。"
+
+msgid "Configure the release source, download options and logging for the LuCI app."
+msgstr "配置 LuCI 插件的发布源、下载选项和日志设置。"
+
+msgid "Confirm"
+msgstr "确认"
+
+msgid "Contains openlist.redb and openlist.key. Keep both files together when backing up."
+msgstr "包含 openlist.redb 和 openlist.key。备份时两个文件必须一起保存。"
+
+msgid "Control the OpenWrt init service for OpenList-rs."
+msgstr "控制 OpenList-rs 的 OpenWrt init 服务。"
+
+msgid "Core"
+msgstr "内核"
+
+msgid "Core Status"
+msgstr "内核状态"
+
+msgid "Core operation completed."
+msgstr "内核操作已完成。"
+
+msgid "Core operation failed"
+msgstr "内核操作失败"
+
+msgid "Core repository"
+msgstr "内核仓库"
+
+msgid "Current WebUI URL"
+msgstr "当前 WebUI 地址"
+
+msgid "Data directory"
+msgstr "数据目录"
+
+msgid "Delete data directory"
+msgstr "删除数据目录"
+
+msgid "Disable"
+msgstr "禁用"
+
+msgid "Download mirror"
+msgstr "下载镜像"
+
+msgid "Download proxy"
+msgstr "下载代理"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Error"
+msgstr "错误"
+
+msgid "Example: http://127.0.0.1:7890"
+msgstr "示例：http://127.0.0.1:7890"
+
+msgid "Example: https://ghfast.top/"
+msgstr "示例：https://ghfast.top/"
+
+msgid "Failed to save configuration"
+msgstr "保存配置失败"
+
+msgid "Failed to save settings"
+msgstr "保存设置失败"
+
+msgid "Format: http://host:port, https://host:port, socks5://host:port or socks5h://host:port. Use http://user:pass@host:port when authentication is required. curl must be installed to use a download proxy."
+msgstr "格式：http://主机:端口、https://主机:端口、socks5://主机:端口 或 socks5h://主机:端口。需要认证时使用 http://用户:密码@主机:端口。使用下载代理需要安装 curl。"
+
+msgid "GitHub token"
+msgstr "GitHub Token"
+
+msgid "Install Core"
+msgstr "安装内核"
+
+msgid "Install or repair the OpenList-rs single-file binary."
+msgstr "安装或修复 OpenList-rs 单文件二进制。"
+
+msgid "Install the OpenList-rs core before opening WebUI."
+msgstr "打开 WebUI 前请先安装 OpenList-rs 内核。"
+
+msgid "Install the OpenList-rs core before using service controls."
+msgstr "使用服务控制前请先安装 OpenList-rs 内核。"
+
+msgid "Installed"
+msgstr "已安装"
+
+msgid "Installing OpenList-rs core..."
+msgstr "正在安装 OpenList-rs 内核..."
+
+msgid "Installing uploaded OpenList-rs core..."
+msgstr "正在安装上传的 OpenList-rs 内核..."
+
+msgid "Listen address"
+msgstr "监听地址"
+
+msgid "Listen address, port and data directory are required."
+msgstr "监听地址、端口和数据目录均为必填项。"
+
+msgid "Logs"
+msgstr "日志"
+
+msgid "LuCI downloads a musl release archive from GitHub Releases and verifies its SHA256 digest. You can also upload an official archive or a single openlist-rs binary for offline installation."
+msgstr "LuCI 会从 GitHub Releases 下载 musl 发行包并校验 SHA256 摘要。也可以上传官方压缩包或单个 openlist-rs 二进制进行离线安装。"
+
+msgid "Manage the OpenList-rs runtime, service, configuration and logs from LuCI."
+msgstr "通过 LuCI 管理 OpenList-rs 的运行环境、服务、配置和日志。"
+
+msgid "No"
+msgstr "否"
+
+msgid "Not available"
+msgstr "不可用"
+
+msgid "Not installed"
+msgstr "未安装"
+
+msgid "Open WebUI"
+msgstr "打开 WebUI"
+
+msgid "OpenList-rs"
+msgstr "OpenList-rs"
+
+msgid "OpenList-rs Configuration"
+msgstr "OpenList-rs 配置"
+
+msgid "OpenList-rs Core"
+msgstr "OpenList-rs 内核"
+
+msgid "OpenList-rs Logs"
+msgstr "OpenList-rs 日志"
+
+msgid "OpenList-rs Settings"
+msgstr "OpenList-rs 设置"
+
+msgid "OpenList-rs is already disabled on boot."
+msgstr "OpenList-rs 已禁用开机启动。"
+
+msgid "OpenList-rs is already enabled on boot."
+msgstr "OpenList-rs 已启用开机启动。"
+
+msgid "OpenList-rs is already running."
+msgstr "OpenList-rs 已在运行。"
+
+msgid "OpenList-rs is already stopped."
+msgstr "OpenList-rs 已停止。"
+
+msgid "Optional URL prefix for GitHub download acceleration, e.g. https://ghfast.top/ . Release archives are fetched through this prefix while SHA256 checksums always come from GitHub directly."
+msgstr "可选的 GitHub 下载加速 URL 前缀，例如 https://ghfast.top/ 。发布归档通过该前缀下载，SHA256 校验文件始终从 GitHub 官方获取。"
+
+msgid "Optional. The token is never shown after saving."
+msgstr "可选。保存后不会再显示 Token。"
+
+msgid "Overview"
+msgstr "概览"
+
+msgid "Pause"
+msgstr "暂停"
+
+msgid "Port"
+msgstr "端口"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Release tag"
+msgstr "Release 标签"
+
+msgid "Remove Core"
+msgstr "删除内核"
+
+msgid "Remove OpenList-rs Core"
+msgstr "移除 OpenList-rs 内核"
+
+msgid "Remove the OpenList-rs core binary from this device."
+msgstr "从此设备移除 OpenList-rs 内核二进制。"
+
+msgid "Removing OpenList-rs core..."
+msgstr "正在移除 OpenList-rs 内核..."
+
+msgid "Repair Reinstall"
+msgstr "修复重装"
+
+msgid "Repair reinstalling OpenList-rs core..."
+msgstr "正在修复重装 OpenList-rs 内核..."
+
+msgid "Restart"
+msgstr "重启"
+
+msgid "Resume"
+msgstr "继续"
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "Runtime settings are passed to openlist-rs as -a, -p and -d command line options."
+msgstr "运行设置会以 -a、-p、-d 命令行参数传给 openlist-rs。"
+
+msgid "Save"
+msgstr "保存"
+
+msgid "Save & Restart"
+msgstr "保存并重启"
+
+msgid "Save Settings"
+msgstr "保存设置"
+
+msgid "Saving and restarting service..."
+msgstr "正在保存并重启服务..."
+
+msgid "Saving configuration..."
+msgstr "正在保存配置..."
+
+msgid "Saving settings..."
+msgstr "正在保存设置..."
+
+msgid "Service"
+msgstr "服务"
+
+msgid "Service action completed."
+msgstr "服务操作已完成。"
+
+msgid "Service action failed"
+msgstr "服务操作失败"
+
+msgid "Service status"
+msgstr "服务状态"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Settings are preserved. Data directory is only removed when selected below."
+msgstr "设置会保留。只有勾选下方选项时才会删除数据目录。"
+
+msgid "Settings saved."
+msgstr "设置已保存。"
+
+msgid "Start"
+msgstr "启动"
+
+msgid "Start on boot"
+msgstr "开机自启"
+
+msgid "Start the OpenList-rs service before opening WebUI."
+msgstr "打开 WebUI 前请先启动 OpenList-rs 服务。"
+
+msgid "Starting core operation..."
+msgstr "正在执行内核操作..."
+
+msgid "Stop"
+msgstr "停止"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Target"
+msgstr "目标架构"
+
+msgid "Unable to query OpenList-rs status"
+msgstr "无法查询 OpenList-rs 状态"
+
+msgid "Upload Core"
+msgstr "上传内核"
+
+msgid "Upload has been cancelled"
+msgstr "上传已取消"
+
+msgid "Use 0.0.0.0 to listen on all interfaces, or 127.0.0.1 for local access only."
+msgstr "使用 0.0.0.0 监听所有网卡，或使用 127.0.0.1 仅允许本机访问。"
+
+msgid "Version"
+msgstr "版本"
+
+msgid "View recent OpenList-rs entries from OpenWrt logread."
+msgstr "从 OpenWrt logread 查看最近的 OpenList-rs 日志。"
+
+msgid "WebUI"
+msgstr "WebUI"
+
+msgid "WebUI is not available"
+msgstr "WebUI 不可用"
+
+msgid "WebUI listens on loopback only. Configure a LAN-reachable listen address, or use an SSH tunnel."
+msgstr "WebUI 仅监听回环地址。请配置局域网可访问的监听地址，或使用 SSH 隧道。"
+
+msgid "When disabled, the LuCI log page no longer shows new runtime logs. Restart OpenList-rs after changing this setting."
+msgstr "关闭后，LuCI 日志页将不再显示新的运行日志。修改此设置后请重启 OpenList-rs。"
+
+msgid "Write to system log"
+msgstr "写入系统日志"
+
+msgid "Yes"
+msgstr "是"
+
+msgid "latest"
+msgstr "latest"

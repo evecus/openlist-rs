@@ -1,0 +1,138 @@
+name: luci release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: LuCI 包版本，例如 v0.1.0
+        required: true
+        default: v0.1.0
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build LuCI packages
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: luci-app-openlist-rs
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run release checks and build packages
+        env:
+          OPENLIST_CORE_REPOSITORY: ${{ github.repository }}
+          OPENLIST_MAINTAINER: ${{ github.actor }}
+        run: scripts/release-check.sh "${{ steps.version.outputs.value }}" dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: luci-packages-unsigned
+          path: luci-app-openlist-rs/dist/*
+
+  sign:
+    name: sign apk packages
+    needs: build
+    runs-on: ubuntu-latest
+    container: alpine:3.21
+    steps:
+      - name: Install git for checkout
+        run: apk add --no-cache git
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: luci-packages-unsigned
+          path: luci-app-openlist-rs/dist
+
+      - name: Install apk-tools and openssl
+        run: apk add --no-cache apk-tools openssl
+
+      - name: Sign apk packages
+        env:
+          APK_SIGNING_KEY: ${{ secrets.LUCI_APK_SIGNING_KEY }}
+        shell: sh
+        run: |
+          set -eu
+          if [ -z "${APK_SIGNING_KEY:-}" ]; then
+            echo "LUCI_APK_SIGNING_KEY is not set; publishing unsigned packages"
+            exit 0
+          fi
+          printf '%s' "$APK_SIGNING_KEY" > /tmp/openlist-rs.rsa
+          chmod 600 /tmp/openlist-rs.rsa
+          luci-app-openlist-rs/scripts/sign-apk.sh /tmp/openlist-rs.rsa luci-app-openlist-rs/dist/*.apk
+          openssl pkey -in /tmp/openlist-rs.rsa -pubout \
+            -out luci-app-openlist-rs/dist/openlist-rs-apk.rsa.pub
+          rm -f /tmp/openlist-rs.rsa
+
+      - name: Refresh checksums after signing
+        shell: sh
+        run: |
+          set -eu
+          cd luci-app-openlist-rs/dist
+          files=""
+          for f in *.ipk *.apk openlist-rs-apk.rsa.pub; do
+            [ -f "$f" ] || continue
+            files="$files $f"
+          done
+          sha256sum $files > sha256sums.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: luci-packages-final
+          path: luci-app-openlist-rs/dist/*
+
+  publish:
+    name: publish release
+    needs: sign
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: luci-packages-final
+          path: luci-app-openlist-rs/dist
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.value }}
+          files: |
+            luci-app-openlist-rs/dist/*.ipk
+            luci-app-openlist-rs/dist/*.apk
+            luci-app-openlist-rs/dist/openlist-rs-apk.rsa.pub
+            luci-app-openlist-rs/dist/sha256sums.txt
+          generate_release_notes: true

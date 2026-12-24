@@ -377,15 +377,48 @@
           </template>
 
           <template v-else-if="form.driver === 'cloud189'">
-            <div class="field">
-              <label>账号（手机号或邮箱）</label>
-              <input class="input" v-model="form.username" placeholder="天翼云盘登录账号" />
+            <div class="login-mode-tabs">
+              <button type="button" class="login-mode-tab" :class="{ active: cloud189Mode === 'qr' }" @click="switchCloud189Mode('qr')">扫码登录</button>
+              <button type="button" class="login-mode-tab" :class="{ active: cloud189Mode === 'password' }" @click="switchCloud189Mode('password')">账号密码</button>
             </div>
-            <div class="field">
-              <label>密码</label>
-              <input class="input" type="password" v-model="form.password" placeholder="登录密码" />
-            </div>
-            <p class="hint-text">使用天翼云盘账号密码登录；若触发验证码，可先用浏览器登录后重试。</p>
+
+            <template v-if="cloud189Mode === 'qr'">
+              <div v-if="cloud189Scan.error && !cloud189Scan.active" class="tv-scan-hint tv-err" style="margin-bottom:10px">{{ cloud189Scan.error }}</div>
+              <div class="tv-login-box">
+                <button type="button" class="btn tv-scan-btn" @click="cloud189StartLogin" :disabled="cloud189Scan.loading || cloud189Scan.polling">
+                  {{ cloud189Scan.loading ? '获取二维码中…' : (cloud189Scan.active ? '刷新二维码' : '📱 扫码登录（天翼云盘 APP）') }}
+                </button>
+
+                <div v-if="cloud189Scan.active" class="tv-scan-panel">
+                  <div v-if="cloud189Scan.qrImg" class="tv-qr-wrap">
+                    <img :src="cloud189Scan.qrImg" alt="登录二维码" class="tv-qr-img" />
+                    <div v-if="cloud189Scan.seconds > 0" class="tv-qr-expire">有效期 {{ cloud189Scan.seconds }}s</div>
+                  </div>
+                  <div v-else-if="cloud189Scan.loading" class="tv-scan-hint">正在获取二维码…</div>
+                  <div class="tv-scan-status" :class="{ 'tv-ok': cloud189Scan.status === '成功', 'tv-err': cloud189Scan.status === '失败' || cloud189Scan.status === '已过期' }">
+                    {{ cloud189Scan.status || '准备中' }}
+                  </div>
+                  <div v-if="cloud189Scan.status === '成功'" class="tv-scan-hint tv-ok">登录成功，凭据已自动填入，点「添加存储」即可</div>
+                  <div v-if="cloud189Scan.error && cloud189Scan.status !== '成功'" class="tv-scan-hint tv-err">{{ cloud189Scan.error }}</div>
+                  <div v-if="cloud189Scan.active && cloud189Scan.status !== '成功'" class="tv-scan-hint">
+                    用天翼云盘 APP 扫一扫，扫码后在手机上确认授权
+                  </div>
+                </div>
+              </div>
+              <p class="hint-text">扫码无需账号密码。扫码成功后凭据自动填入，直接保存即可。</p>
+            </template>
+
+            <template v-else>
+              <div class="field">
+                <label>账号（手机号或邮箱）</label>
+                <input class="input" v-model="form.username" placeholder="天翼云盘登录账号" />
+              </div>
+              <div class="field">
+                <label>密码</label>
+                <input class="input" type="password" v-model="form.password" placeholder="登录密码" />
+              </div>
+              <p class="hint-text">账号密码登录。若触发验证码，可改用扫码登录。</p>
+            </template>
           </template>
 
           <template v-else-if="form.driver === 'local'">
@@ -795,7 +828,7 @@
 <script setup>
 import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue'
 import Icon from './Icon.vue'
-import qrcode from 'qrcode-generator'
+import { useQrLogin } from '../useQrLogin.js'
 
 const props = defineProps({
   accounts: { type: Array, required: true },
@@ -874,6 +907,7 @@ const form = reactive({
   password: '',
   refresh_token: '',
   authorization: '',
+  qr_redirect_url: '',
   root_path: '',
   url: '',
   share_key: '',
@@ -940,6 +974,8 @@ const currentDriverLabel = computed(
 
 function resetForm() {
   editingId.value = null
+  cloud189Mode.value = 'qr'
+  cloud189ScanRef.reset()
   form.driver = 'quark'
   form.name = ''
   form.cookie = ''
@@ -947,6 +983,7 @@ function resetForm() {
   form.password = ''
   form.refresh_token = ''
   form.authorization = ''
+  form.qr_redirect_url = ''
   form.root_path = ''
   form.url = ''
   form.share_key = ''
@@ -985,140 +1022,59 @@ function closeModal() {
 const loadingSecret = ref(false)
 const secretError = ref('')
 
-// ===== 夸克/UC TV 扫码登录 =====
-const tvScan = reactive({
-  active: false,        // 是否处于扫码流程
-  loading: false,       // 正在请求二维码
-  polling: false,       // 正在轮询
-  qrImg: '',            // 二维码 data URL（SVG）
-  queryToken: '',
-  deviceId: '',
-  status: '',           // '等待扫码' | '等待确认' | '成功' | '失败' | '已过期'
-  error: '',
-  seconds: 0,           // 二维码剩余有效秒数
+// ===== 通用扫码登录（夸克/UC TV、天翼云盘）=====
+const tvScanRef = useQrLogin({
+  beginUrl: '/api/quark-tv/qr-begin',
+  pollUrl: '/api/quark-tv/qr-poll',
+  beginBody: () => ({ driver: form.driver, device_id: (form.device_id || '').trim() }),
+  pollBody: (token, extra) => ({
+    driver: form.driver,
+    query_token: token,
+    device_id: extra.device_id || (form.device_id || '').trim() || '',
+  }),
+  onSuccess: (data) => {
+    form.refresh_token = data.refresh_token || ''
+    if (data.access_token) form.access_token = data.access_token
+    if (data.device_id) form.device_id = data.device_id
+  },
+  seconds: 120,
+  interval: 1500,
 })
-let tvPollTimer = null
-let tvCountdownTimer = null
+const tvScan = tvScanRef.scan
+const tvStartLogin = tvScanRef.start
 
-function stopTvPolling() {
-  if (tvPollTimer) { clearInterval(tvPollTimer); tvPollTimer = null }
-  if (tvCountdownTimer) { clearInterval(tvCountdownTimer); tvCountdownTimer = null }
-}
-
-function resetTvScan() {
-  stopTvPolling()
-  tvScan.active = false
-  tvScan.loading = false
-  tvScan.polling = false
-  tvScan.qrImg = ''
-  tvScan.queryToken = ''
-  tvScan.deviceId = ''
-  tvScan.status = ''
-  tvScan.error = ''
-  tvScan.seconds = 0
-}
-
-onBeforeUnmount(resetTvScan)
-
-/** 把 qr_data 文本编码成二维码 SVG data URL */
-// 夸克 TV /oauth/authorize 返回的 qr_data 本身就是 PNG 图片的 base64，
-// 直接作为 img src 显示即可；仅当它退化成纯文本链接时才用本地库编码。
-function renderQr(data) {
-  if (!data) return ''
-  const s = String(data).trim()
-  // 已经是图片：data URI 或 PNG/JPEG base64
-  if (s.startsWith('data:image/')) return s
-  if (s.startsWith('iVBOR')) return 'data:image/png;base64,' + s   // PNG
-  if (s.startsWith('/9j/')) return 'data:image/jpeg;base64,' + s   // JPEG
-  // 纯文本（二维码内容）→ 本地编码
-  try {
-    const qr = qrcode(0, 'M')
-    qr.addData(s)
-    qr.make()
-    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(qr.createSvgTag({ scalable: true }))
-  } catch (e) {
-    return ''
+// 天翼登录方式：qr=扫码（token 凭据）/ password=账号密码
+const cloud189Mode = ref('qr')
+function switchCloud189Mode(mode) {
+  if (cloud189Mode.value === mode) return
+  cloud189Mode.value = mode
+  cloud189ScanRef.reset()
+  // 切换时清空另一种方式的凭据，避免保存时混用
+  if (mode === 'password') {
+    form.access_token = ''
+    form.refresh_token = ''
+    form.qr_redirect_url = ''
+  } else {
+    form.username = ''
+    form.password = ''
   }
 }
 
-/** 第 1 步：获取二维码 */
-async function tvStartLogin() {
-  tvScan.error = ''
-  tvScan.status = ''
-  tvScan.loading = true
-  tvScan.active = true
-  stopTvPolling()
-  // 编辑态沿用已保存的 device_id，保证 token 与既有凭据一致
-  const deviceId = (form.device_id || '').trim()
-  try {
-    const r = await fetch('/api/quark-tv/qr-begin', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ driver: form.driver, device_id: deviceId }),
-    })
-    const data = await r.json().catch(() => ({}))
-    if (!r.ok) throw new Error(data || '获取二维码失败')
-    if (!data.qr_data) throw new Error('二维码数据为空')
-    tvScan.qrImg = renderQr(data.qr_data)
-    tvScan.queryToken = data.query_token || ''
-    tvScan.deviceId = data.device_id || deviceId
-    if (!tvScan.qrImg) throw new Error('二维码生成失败')
-    tvScan.status = '等待扫码'
-    tvScan.seconds = 120
-    // 倒计时（二维码通常 2 分钟有效）
-    tvCountdownTimer = setInterval(() => {
-      tvScan.seconds = Math.max(0, tvScan.seconds - 1)
-      if (tvScan.seconds === 0) {
-        stopTvPolling()
-        tvScan.status = '已过期'
-        tvScan.error = '二维码已过期，请刷新后重试'
-      }
-    }, 1000)
-    // 立即轮询一次，之后每 1.5 秒
-    tvPollOnce()
-    tvPollTimer = setInterval(tvPollOnce, 1500)
-  } catch (e) {
-    tvScan.loading = false
-    tvScan.error = typeof e === 'string' ? e : (e.message || String(e))
-    tvScan.status = '失败'
-  } finally {
-    tvScan.loading = false
-  }
-}
-
-/** 第 2 步：轮询扫码结果 */
-async function tvPollOnce() {
-  if (tvScan.polling || !tvScan.queryToken || tvScan.seconds <= 0) return
-  tvScan.polling = true
-  try {
-    const r = await fetch('/api/quark-tv/qr-poll', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        driver: form.driver,
-        query_token: tvScan.queryToken,
-        device_id: tvScan.deviceId,
-      }),
-    })
-    const data = await r.json().catch(() => ({}))
-    if (!r.ok) throw new Error(typeof data === 'string' ? data : (data.message || '轮询失败'))
-    if (data.status === 'ok') {
-      stopTvPolling()
-      form.refresh_token = data.refresh_token || ''
-      if (data.access_token) form.access_token = data.access_token
-      form.device_id = tvScan.deviceId
-      tvScan.status = '成功'
-      tvScan.seconds = 0
-    } else if (data.status === 'pending') {
-      tvScan.status = '等待扫码'
-    }
-  } catch (e) {
-    // 网络抖动不中断轮询，仅在状态栏提示
-    tvScan.error = typeof e === 'string' ? e : (e.message || String(e))
-  } finally {
-    tvScan.polling = false
-  }
-}
+const cloud189ScanRef = useQrLogin({
+  beginUrl: '/api/cloud189/qr-begin',
+  pollUrl: '/api/cloud189/qr-poll',
+  beginBody: () => ({}),
+  pollBody: (token) => ({ qr_token: token }),
+  onSuccess: (data) => {
+    form.access_token = data.access_token || ''
+    form.refresh_token = data.refresh_token || ''
+  },
+  seconds: 300,
+  interval: 2000,
+  pendingText: '等待确认',
+})
+const cloud189Scan = cloud189ScanRef.scan
+const cloud189StartLogin = cloud189ScanRef.start
 
 // 点击编辑图标：弹窗打开并回填信息（包括凭据，如 cookie/密码/refresh_token）
 async function startEdit(account) {
@@ -1133,6 +1089,7 @@ async function startEdit(account) {
   form.password = ''
   form.refresh_token = ''
   form.authorization = ''
+  form.qr_redirect_url = ''
   form.root_path = ''
   form.url = ''
   form.share_key = ''
@@ -1159,11 +1116,17 @@ async function startEdit(account) {
     form.password = secret.password ?? ''
     form.refresh_token = secret.refresh_token ?? ''
     form.authorization = secret.authorization ?? ''
+    form.qr_redirect_url = secret.qr_redirect_url ?? ''
     form.root_path = secret.root_path ?? ''
     form.url = secret.url ?? ''
     form.share_key = secret.share_key ?? ''
     form.share_pwd = secret.share_pwd ?? ''
     form.access_token = secret.access_token ?? ''
+    // 天翼：已有 token 说明是扫码账号，默认显示扫码 tab
+    if (form.driver === 'cloud189') {
+      cloud189Mode.value = (form.access_token || form.qr_redirect_url) ? 'qr' : 'password'
+      cloud189ScanRef.reset()
+    }
     form.cookies = secret.cookies ?? ''
     form.region = secret.region ?? 'global'
     form.is_sharepoint = secret.is_sharepoint ?? false
@@ -1212,6 +1175,17 @@ async function startEdit(account) {
 }
 
 function submit() {
+  if (form.driver === 'cloud189') {
+    const hasToken = !!(form.access_token || form.qr_redirect_url)
+    const hasUserPass = !!(form.username && form.password)
+    if (cloud189Mode.value === 'qr' && !hasToken) {
+      cloud189Scan.error = '请先扫码并在手机上确认授权，或切换到「账号密码」登录'
+      return
+    }
+    if (cloud189Mode.value === 'password' && !hasUserPass) {
+      return // 交给后端给出「需要账号密码」提示
+    }
+  }
   if (editingId.value) {
     emit('edit', { id: editingId.value, ...form })
   } else {
@@ -1706,6 +1680,34 @@ const badgeStyle = (d) => {
 }
 .storage-card.disabled .sc-name {
   color: var(--ol-text-dim);
+}
+
+/* ===== 天翼云盘登录方式切换 ===== */
+.login-mode-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.1);
+  margin-bottom: 14px;
+}
+.login-mode-tab {
+  flex: 1;
+  padding: 7px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ol-text-dim, #86909c);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.login-mode-tab:hover { color: var(--ol-text, #1d2129); }
+.login-mode-tab.active {
+  background: var(--ol-panel, #fff);
+  color: var(--ol-primary, #0091ff);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .08);
 }
 
 /* ===== 夸克/UC TV 扫码登录 ===== */
