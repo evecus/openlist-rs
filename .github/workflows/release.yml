@@ -1,6 +1,9 @@
 name: release
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       version:
@@ -46,22 +49,29 @@ jobs:
             artifact: openlist-rs-android-arm64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      # 1. 前端构建（产物 web/dist 由 rust-embed 在编译期嵌入）
-      - uses: actions/setup-node@v4
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 1. 前端工具链（构建由 justfile 统一编排）
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Build frontend
-        working-directory: web
-        run: |
-          npm install --no-audit --no-fund
-          npm run build
+      - uses: extractions/setup-just@v4
 
       - name: Inject version into Cargo.toml
         shell: bash
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="${{ steps.version.outputs.value }}"
           VERSION="${VERSION#v}"
           sed -i.bak "s/^version = .*/version = \"${VERSION}\"/" Cargo.toml
           rm -f Cargo.toml.bak
@@ -115,9 +125,9 @@ jobs:
           key: ${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ matrix.target }}-cargo-
 
-      # 4. 编译（rustls TLS，无 openssl 依赖）
+      # 4. 编译：justfile 统一编排「前端构建 → 后端编译」（rustls TLS，无 openssl 依赖）
       - name: Build release
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: just release --locked --target ${{ matrix.target }}
 
       # 5. 打包并发布
       - name: Package (Unix)
@@ -141,18 +151,20 @@ jobs:
 
       - name: Upload release assets (Unix)
         if: runner.os != 'Windows'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.version }}
-          name: openlist-rs ${{ github.event.inputs.version }}
+          tag_name: ${{ steps.version.outputs.value }}
+          name: openlist-rs ${{ steps.version.outputs.value }}
           files: |
             ${{ matrix.artifact }}.tar.gz
+            ${{ matrix.artifact }}.tar.gz.sha256
 
       - name: Upload release assets (Windows)
         if: runner.os == 'Windows'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.version }}
-          name: openlist-rs ${{ github.event.inputs.version }}
+          tag_name: ${{ steps.version.outputs.value }}
+          name: openlist-rs ${{ steps.version.outputs.value }}
           files: |
             ${{ matrix.artifact }}.zip
+            ${{ matrix.artifact }}.zip.sha256

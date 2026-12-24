@@ -1,3 +1,8 @@
 target/
+web/data/
 web/dist/
 web/node_modules/
+node_modules/
+data/
+.workbuddy
+

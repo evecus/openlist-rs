@@ -123,7 +123,7 @@ async fn main() {
 fn run_command(cmd: Cmd, dir: &str) {
     match cmd {
         Cmd::ResetUser => {
-            let store = config::Store::load(dir);
+            let store = open_store(dir);
             let pass = state::random_password();
             store
                 .update_web_auth(Some("admin".to_string()), Some(pass.clone()))
@@ -134,7 +134,7 @@ fn run_command(cmd: Cmd, dir: &str) {
         }
         Cmd::SetAccount => {
             let user = prompt_input("请输入新的面板用户名: ");
-            let store = config::Store::load(dir);
+            let store = open_store(dir);
             // 数据库尚无密码时补一个随机密码，避免出现“有账号无密码”
             let need_pass = {
                 let data = store.data.lock().unwrap();
@@ -154,7 +154,7 @@ fn run_command(cmd: Cmd, dir: &str) {
         }
         Cmd::SetPassword => {
             let pass = prompt_input("请输入新的面板密码: ");
-            let store = config::Store::load(dir);
+            let store = open_store(dir);
             // 数据库尚无账号时补默认 admin，避免出现“有密码无账号”
             let need_user = {
                 let data = store.data.lock().unwrap();
@@ -170,6 +170,20 @@ fn run_command(cmd: Cmd, dir: &str) {
                 .update_web_auth(user, Some(pass))
                 .unwrap_or_else(|e| panic!("写入数据库失败: {e}"));
             println!("面板密码已更新");
+        }
+    }
+}
+
+/// 打开数据目录；失败时给出可操作提示并以非零码退出
+///
+/// 服务运行期间 redb 被独占加锁，此时执行子命令会失败，必须提示先停服务，
+/// 否则旧版直接 panic，用户只看到一段 backtrace。
+fn open_store(dir: &str) -> config::Store {
+    match config::Store::load(dir) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            std::process::exit(1);
         }
     }
 }

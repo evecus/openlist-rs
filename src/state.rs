@@ -124,7 +124,7 @@ pub(crate) struct AppState {
 
 impl AppState {
     pub(crate) fn new(dir: &str) -> Self {
-        let store = Arc::new(Store::load(dir));
+        let store = Arc::new(Store::load(dir).unwrap_or_else(|e| panic!("{e}")));
         let auth = Arc::new(std::sync::RwLock::new(init_web_auth(&store)));
         AppState {
             store,

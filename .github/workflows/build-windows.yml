@@ -12,18 +12,13 @@ jobs:
     name: build (windows-x64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      # 1. 前端构建（产物 web/dist 由 rust-embed 在编译期嵌入）
-      - uses: actions/setup-node@v4
+      # 1. 前端工具链（构建由 justfile 统一编排）
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Build frontend
-        working-directory: web
-        shell: bash
-        run: |
-          npm install --no-audit --no-fund
-          npm run build
+      - uses: extractions/setup-just@v4
 
       # 2. Rust 工具链（MSVC，Windows 原生）
       - uses: dtolnay/rust-toolchain@stable
@@ -35,9 +30,9 @@ jobs:
         with:
           key: windows-msvc
 
-      # 3. 编译（rustls TLS，无 openssl 依赖）
+      # 3. 编译：justfile 统一编排「前端构建 → 后端编译」（rustls TLS，无 openssl 依赖）
       - name: Build release
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: just release --locked --target x86_64-pc-windows-msvc
 
       # 4. 打包上传（artifact 保留 7 天，Actions 页面下载）
       - name: Package
@@ -50,7 +45,7 @@ jobs:
           "$h  openlist-rs-windows-x64.zip" | Out-File -Encoding ascii "openlist-rs-windows-x64.zip.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: openlist-rs-windows-x64
           path: |

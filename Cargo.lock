@@ -1550,6 +1550,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "bytes",
  "clap",
  "encoding_rs",
  "futures-util",

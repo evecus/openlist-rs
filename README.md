@@ -47,9 +47,9 @@ openlist-rs.exe -a 0.0.0.0 -p 8080 -d D:\olm
 # 忘记密码：重置为 admin + 新随机密码
 openlist-rs.exe reset-user -d D:\olm
 
-# 交互式修改用户名 / 密码
-openlist-rs.exe set-account
-openlist-rs.exe set-password
+# 交互式修改用户名 / 密码（同样要带 -d，见下）
+openlist-rs.exe set-account -d D:\olm
+openlist-rs.exe set-password -d D:\olm
 ```
 
 - 账号数据持久化到 `<数据目录>/openlist.redb`（redb 嵌入式数据库），写入前用 AES-256-GCM 加密
@@ -58,15 +58,69 @@ openlist-rs.exe set-password
 - 从旧的 JSON 版升级：把原来的 `config.json` 放进数据目录即可，首次启动自动导入（原文件保留，确认后手动删除）
 - 会话保存在内存中，重启服务后需重新登录
 
+### 命令行重置密码
+
+`reset-user` / `set-account` / `set-password` 三个子命令操作的是 `-d` 指定的那个数据库，
+而 `-d` 的默认值是**相对路径 `data`**（不是服务正在使用的目录）。所以：
+
+1. **必须显式指定 `-d`**，且要和服务启动时用同一个目录。不带 `-d` 会在当前目录新建一个空
+   数据库并重置它——看起来成功了，实际面板账号一点没改。
+2. **必须先停服务。** redb 是独占锁，服务运行时打开同一个数据库会失败
+   （新版明确提示先停服务，旧版直接 panic 吐 backtrace）。
+
+正确顺序：
+
+```
+# 以 OpenWrt 为例；Windows / Linux 同理，先停掉正在运行的进程
+service openlist-rs stop
+
+# -d 必须指向服务实际使用的数据目录（用相对路径会改错库）
+openlist-rs set-password -d /etc/openlist-rs    # 自己输入新密码
+openlist-rs reset-user   -d /etc/openlist-rs    # 随机生成并打印新密码
+openlist-rs set-account  -d /etc/openlist-rs    # 改用户名
+
+service openlist-rs start
+```
+
+新密码只写入加密数据库，不会以任何明文形式落盘，也没有额外的备份文件。
+
+### 数据目录必须持久
+
+OpenWrt / ImmortalWrt 上 `/var` 是 `/tmp` 的符号链接（tmpfs），重启即清空。
+放在 `/var/...` 下每次重启都会丢失数据库和密钥，核心只能重新生成随机密码——
+表现就是「运行一段时间后密码莫名其妙登录不了」。
+
+用 `/etc/openlist-rs`，大容量需求放 `/mnt/<挂载点>/openlist-rs`。
+数据目录落在 tmpfs / ramfs 上时，启动会打印警告。
+
 ## 运行
 
 启动后访问 `http://<addr>:<port>`（默认 http://0.0.0.0:5244，本机用 http://127.0.0.1:5244）。
 
 ## 开发
 
+用 [just](https://github.com/casey/just#installation) 统一构建入口（前端产物在编译期嵌入二进制，故必须先构建前端）：
+
 ```
-# 后端（需要 x86_64-pc-windows-gnu 工具链 + MinGW，本机配置见 ~/.cargo/config.toml）
-cargo run
+just dev          # 一条命令同时起前后端（Ctrl-C 一起停）
+just build        # 前端 npm build → 后端 cargo build
+just release      # 前端 npm build → 后端 cargo build --release
+just test         # cargo test --workspace
+just check        # cargo clippy
+```
+
+也可以单独启动前后端（两个终端）：
+
+```
+just dev-backend  # 后端，对齐 vite 代理端口 5299
+just dev-web      # 前端 vite dev server（/api 代理到 5299）
+```
+
+不用 just 也可以手动执行等价命令：
+
+```
+# 后端（Windows 需 x86_64-pc-windows-gnu 工具链 + MinGW，见 ~/.cargo/config.toml）
+cargo run -- -p 5299
 
 # 前端（另开终端）
 cd web
