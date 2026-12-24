@@ -218,6 +218,11 @@ textarea.input:focus {
   color: var(--ol-danger);
   border: 1px solid rgba(245, 63, 63, 0.25);
 }
+.alert-success {
+  background: rgba(0, 180, 42, 0.1);
+  color: var(--ol-success);
+  border: 1px solid rgba(0, 180, 42, 0.25);
+}
 
 /* ---------- card ---------- */
 .card {

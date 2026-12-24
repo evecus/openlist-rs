@@ -127,6 +127,8 @@ pub(crate) struct AppState {
     pub(crate) upload_progress: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU64>>>>,
     /// 天翼云盘扫码登录会话：token -> (会话, 创建时间 Unix 秒)
     pub(crate) cloud189_qr_sessions: Cloud189QrSessions,
+    /// 离线下载任务（网盘 → 本机存储）
+    pub(crate) transfers: Arc<crate::transfer::TransferManager>,
 }
 
 impl AppState {
@@ -142,6 +144,7 @@ impl AppState {
             list_cache: Arc::new(ListCache::new()),
             upload_progress: Arc::new(Mutex::new(HashMap::new())),
             cloud189_qr_sessions: Arc::new(Mutex::new(HashMap::new())),
+            transfers: Arc::new(crate::transfer::TransferManager::default()),
         }
     }
 

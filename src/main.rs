@@ -5,6 +5,7 @@ mod compat;
 mod config;
 mod drivers;
 mod state;
+mod transfer;
 mod webdav_server;
 
 use clap::{Parser, Subcommand};
@@ -95,6 +96,11 @@ async fn main() {
         .route("/api/fs/rename", post(compat::compat_fs_rename))
         .route("/api/fs/move", post(compat::compat_fs_move))
         .route("/api/fs/copy", post(compat::compat_fs_copy))
+        // 离线下载任务（网盘 → 本机存储）
+        .route("/api/transfer", post(api::transfer_start).get(api::transfer_list))
+        .route("/api/transfer/{id}/cancel", post(api::transfer_cancel))
+        .route("/api/transfer/{id}/pause", post(api::transfer_pause))
+        .route("/api/transfer/{id}", delete(api::transfer_remove))
         .route("/api/fs/remove", post(compat::compat_fs_remove))
         .route("/api/fs/put", post(compat::compat_fs_put))
         .route("/api/fs/form", post(compat::compat_fs_form))

@@ -1926,6 +1926,77 @@ pub(crate) async fn get_download(
     }
 }
 
+// ---------- 离线下载任务（网盘 → 本机存储） ----------
+
+#[derive(Deserialize)]
+pub(crate) struct TransferReq {
+    #[serde(default)]
+    src_dir: String,
+    #[serde(default)]
+    dst_dir: String,
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+/// POST /api/transfer —— 提交离线下载任务（可多个文件）
+pub(crate) async fn transfer_start(
+    State(st): State<AppState>,
+    Json(req): Json<TransferReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if req.names.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "names 为空".into()));
+    }
+    let mut ids = Vec::new();
+    for name in &req.names {
+        match crate::transfer::start_transfer(
+            st.clone(), req.src_dir.clone(), req.dst_dir.clone(), name.clone(),
+        ).await {
+            Ok(id) => ids.push(id),
+            Err(e) => return Err((StatusCode::BAD_REQUEST, format!("{name}: {e}"))),
+        }
+    }
+    Ok(Json(json!({ "ok": true, "ids": ids })))
+}
+
+/// GET /api/transfer —— 列出所有离线任务
+pub(crate) async fn transfer_list(State(st): State<AppState>) -> Json<Value> {
+    let tasks = crate::transfer::list_tasks(&st).await;
+    Json(json!({ "ok": true, "tasks": tasks }))
+}
+
+/// POST /api/transfer/{id}/cancel —— 取消任务
+pub(crate) async fn transfer_cancel(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    crate::transfer::cancel_task(&st, &id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// POST /api/transfer/{id}/pause —— 暂停/继续切换
+pub(crate) async fn transfer_pause(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let status = crate::transfer::toggle_pause(&st, &id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true, "status": status })))
+}
+
+/// DELETE /api/transfer/{id} —— 删除任务记录
+pub(crate) async fn transfer_remove(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    crate::transfer::remove_task(&st, &id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// 从配置读取分段并发数（1-10，默认 4），供各 proxy_stream 调用点使用
 pub(crate) fn stream_segments(st: &AppState) -> u8 {
     st.store
