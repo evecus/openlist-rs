@@ -8,6 +8,8 @@ pub mod pan115;
 pub mod pan123;
 pub mod pan139;
 pub mod pan189;
+pub mod cloud189_qr;
+pub mod pc_session;
 pub mod quark;
 pub mod share123;
 pub mod thunder;
@@ -350,9 +352,15 @@ impl Driver {
                 drive_type.clone(),
                 store,
             )),
-            Credential::Cloud189 { username, password, cookie } => Driver::Cloud189(
-                pan189::Cloud189::new(username.clone(), password.clone()).with_cookie(cookie),
-            ),
+            Credential::Cloud189 { username, password, access_token, refresh_token, qr_redirect_url, cookie } => {
+                Driver::Cloud189(pan189::Cloud189::new(
+                    username.clone(),
+                    password.clone(),
+                    access_token.clone(),
+                    refresh_token.clone(),
+                    qr_redirect_url.clone(),
+                ).with_cookie(cookie))
+            }
             Credential::Local {
                 root_path,
                 recycle_bin_path,

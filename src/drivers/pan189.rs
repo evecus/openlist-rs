@@ -47,6 +47,10 @@ pub struct Cloud189 {
     jar: Arc<reqwest::cookie::Jar>,
     username: String,
     password: String,
+    /// 旧版一次性回调地址（兼容旧配置，已失效）
+    qr_redirect_url: String,
+    /// PC 体系会话（accessToken 换 sessionKey/Secret，内存态）
+    pc_session: Option<Arc<super::pc_session::PcSession>>,
     /// 上传接口 RSA 公钥缓存 (pubKey, pkId, expire 毫秒)，对齐 Go d.rsa（getResKey 缓存）
     rsa_cache: Mutex<Option<(String, String, i64)>>,
 }
@@ -114,17 +118,32 @@ fn b64tohex(a: &str) -> String {
     d
 }
 
+/// 把服务端返回的裸 base64 公钥包成 RFC 7468 严格格式的 PEM。
+///
+/// 天翼服务端返回的是**单行** base64（如 216 字符），而 pkcs8 底层的
+/// pem-rfc7468 解码器要求 base64 每 64 字符换行；直接塞进 PEM 会报
+/// "PEM Base64 error: invalid Base64 encoding"（Go 的 pem.Decode 宽容，Rust 严格）。
+fn parse_public_key(j_rsakey: &str) -> Result<RsaPublicKey, String> {
+    let raw: String = j_rsakey.chars().filter(|c| !c.is_whitespace()).collect();
+    if raw.is_empty() {
+        return Err("189 公钥为空".into());
+    }
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in raw.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).map_err(|e| format!("189 公钥含非 UTF-8 字符: {e}"))?);
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    RsaPublicKey::from_public_key_pem(&pem)
+        .map_err(|e| format!("189 公钥解析失败: {e}"))
+}
+
 /// 对齐 Go RsaEncode(data, j_rsakey, hex=true)：
 /// 1. 把 j_rsakey 包进 PEM 头尾解析 PKIX 公钥（Go: pem.Decode + x509.ParsePKIXPublicKey）
 /// 2. RSA-PKCS1v15 加密
 /// 3. base64 编码后走 b64tohex 转换（不是标准 hex::encode）
 fn rsa_encrypt_hex(data: &[u8], j_rsakey: &str) -> Result<String, String> {
-    let pem_str = format!(
-        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
-        j_rsakey
-    );
-    let pub_key = RsaPublicKey::from_public_key_pem(&pem_str)
-        .map_err(|e| format!("189 公钥解析失败: {e}"))?;
+    let pub_key = parse_public_key(j_rsakey)?;
     let mut rng = rand::thread_rng();
     let encrypted = pub_key
         .encrypt(&mut rng, Pkcs1v15Encrypt, data)
@@ -135,6 +154,25 @@ fn rsa_encrypt_hex(data: &[u8], j_rsakey: &str) -> Result<String, String> {
 
 /// 对齐 Go 版 utils.Json.Get(body, "result").ToInt()：
 /// 天翼接口的 result 字段可能是字符串 "0" 也可能是整数 0，两者都视为成功
+/// id 字段兼容字符串（PC 体系）与数字（老 189 体系）
+fn json_id(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 解析天翼 API 的数值字段：服务端可能返回 JSON 数字或字符串（如 "2158696196"）。
+/// 直接 as_u64() 会把字符串变成 0（文件大小显示 0B 的根因）。
+fn json_u64(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn json_result(v: &Value) -> Option<i64> {
     match v.get("result")? {
         Value::Number(n) => n.as_i64(),
@@ -144,7 +182,13 @@ fn json_result(v: &Value) -> Option<i64> {
 }
 
 impl Cloud189 {
-    pub fn new(username: String, password: String) -> Self {
+    pub fn new(
+        username: String,
+        password: String,
+        access_token: String,
+        refresh_token: String,
+        qr_redirect_url: String,
+    ) -> Self {
         // 共享 cookie jar：登录态在两个 client 之间通用（对齐 Go resty.NewWithClient(d.client)）
         // 注意：不要把 Referer 放进 default_headers——reqwest 的 RequestBuilder::header()
         // 是 append 语义（Go resty SetHeaders 是覆盖），会导致登录请求携带两个 Referer，
@@ -161,12 +205,22 @@ impl Cloud189 {
             .redirect(Policy::none())
             .build()
             .unwrap();
+        let pc_session = if access_token.is_empty() {
+            None
+        } else {
+            Some(Arc::new(super::pc_session::PcSession::new(
+                access_token.clone(),
+                refresh_token.clone(),
+            )))
+        };
         Cloud189 {
             http,
             http_no_redirect,
             jar,
             username,
             password,
+            qr_redirect_url,
+            pc_session,
             rsa_cache: Mutex::new(None),
         }
     }
@@ -410,7 +464,7 @@ impl Cloud189 {
             if retried {
                 return Err("189 会话失效且重登失败".into());
             }
-            self.login().await?;
+            self.relogin().await?;
             return Box::pin(self.request_with_form(method, url, query, form, true)).await;
         }
         let res_code = v.get("res_code").and_then(|c| c.as_i64()).unwrap_or(0);
@@ -424,10 +478,83 @@ impl Cloud189 {
         Ok(v)
     }
 
+    /// PC 体系（189pc）数据面请求：自动加 clientSuffix + HMAC 签名头，
+    /// 响应含 InvalidSessionKey / userSessionBO is null 时自动刷新 token 并重试一次。
+    /// query 参数明文传递（对齐 Go y.get/y.post: params=nil，不加密，签名的 params 为空）。
+    async fn pc_request(
+        &self,
+        method: Method,
+        url: &str,
+        query: &[(&str, String)],
+        form: Option<&[(&str, String)]>,
+        retried: bool,
+    ) -> Result<Value, String> {
+        let sess = self.pc_session.as_ref().ok_or("189 PC 会话未初始化")?;
+        let headers = sess.sign_headers(url, method.as_str(), "")?;
+        let suffix = super::pc_session::client_suffix();
+
+        // 把 clientSuffix 拼进 URL（它不是 &[(&str,String)] 方便追加，直接构造 query 串）
+        let mut url_obj = reqwest::Url::parse(url).map_err(|e| format!("189 URL 无效 ({url}): {e}"))?;
+        {
+            let mut q = url_obj.query_pairs_mut();
+            for part in suffix.split('&') {
+                if let Some((k, v)) = part.split_once('=') {
+                    q.append_pair(k, v);
+                }
+            }
+            for (k, v) in query {
+                q.append_pair(k, v);
+            }
+        }
+
+        let mut req = self.http.request(method.clone(), url_obj);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        req = req.header("Referer", "https://cloud.189.cn/");
+        if let Some(f) = form {
+            req = req.form(f);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("189 PC 请求失败: {e}"))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("189 PC 响应读取失败: {e}"))?;
+        if text.contains("InvalidSessionKey") || text.contains("userSessionBO is null") {
+            if retried {
+                return Err("189 会话失效且刷新后仍失败".into());
+            }
+            sess.refresh_session(&self.http).await?;
+            return Box::pin(self.pc_request(method, url, query, form, true)).await;
+        }
+        // 天翼部分接口（如 listFiles）返回 XML 而非 JSON，需要转换
+        if text.trim_start().starts_with("<?xml") || text.trim_start().starts_with("<listFiles") {
+            return super::pc_session::parse_list_files_xml(&text);
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("189 PC 响应解析失败: {e}: {}", &text[..text.len().min(200)]))
+    }
+
+    /// 统一重登入口：
+    /// - 扫码账号（有 pc_session）：用 accessToken 换 sessionKey/Secret（新 PC 体系）
+    /// - 旧扫码配置（qr_redirect_url）：跟随回调换 cookie（兼容，但已失效）
+    /// - 密码账号：走 login()
+    async fn relogin(&self) -> Result<(), String> {
+        if let Some(ref sess) = self.pc_session {
+            return sess.refresh_session(&self.http).await;
+        }
+        if !self.qr_redirect_url.is_empty() {
+            return self.follow_login_redirect(&self.qr_redirect_url).await;
+        }
+        self.login().await
+    }
+
     /// 对齐 Go Init()：验证凭据（登录）
     pub async fn validate(&self) -> Result<(), String> {
-        self.login().await?;
-        Ok(())
+        self.relogin().await
     }
 
     fn normalize_fid(&self, fid: &str) -> String {
@@ -454,27 +581,45 @@ impl Cloud189 {
                 ("orderBy", "lastOpTime"),
                 ("descending", "true"),
             ];
-            let v = self
-                .request(
+            let v = if self.pc_session.is_some() {
+                // PC 体系（扫码）：api.cloud.189.cn + HMAC 签名
+                let pc_query: Vec<(&str, String)> = vec![
+                    ("folderId", fid.clone()),
+                    ("fileType", "0".into()),
+                    ("mediaAttr", "0".into()),
+                    ("iconOption", "5".into()),
+                    ("pageNum", page_str.clone()),
+                    ("pageSize", "60".into()),
+                    ("recursive", "0".into()),
+                    ("orderBy", "lastOpTime".into()),
+                    ("descending", "true".into()),
+                ];
+                self.pc_request(
+                    Method::GET,
+                    "https://api.cloud.189.cn/listFiles.action",
+                    &pc_query,
+                    None,
+                    false,
+                )
+                .await?
+            } else {
+                self.request(
                     Method::GET,
                     "https://cloud.189.cn/api/open/file/listFiles.action",
                     Some(&query),
                     false,
                 )
-                .await?;
+                .await?
+            };
             let ao = v.get("fileListAO").cloned().unwrap_or(Value::Null);
-            let count = ao.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+            let count = json_u64(ao.get("count"));
             if count == 0 {
                 break;
             }
             if let Some(list) = ao.get("folderList").and_then(|l| l.as_array()) {
                 for f in list {
                     files.push(Entry {
-                        fid: f
-                            .get("id")
-                            .and_then(|i| i.as_i64())
-                            .unwrap_or(0)
-                            .to_string(),
+                        fid: json_id(f.get("id")),
                         name: f.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
                         size: 0,
                         is_dir: true,
@@ -492,13 +637,9 @@ impl Cloud189 {
             if let Some(list) = ao.get("fileList").and_then(|l| l.as_array()) {
                 for f in list {
                     files.push(Entry {
-                        fid: f
-                            .get("id")
-                            .and_then(|i| i.as_i64())
-                            .unwrap_or(0)
-                            .to_string(),
+                        fid: json_id(f.get("id")),
                         name: f.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-                        size: f.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                        size: json_u64(f.get("size")),
                         is_dir: false,
                         updated_at: f
                             .get("lastOpTime")
@@ -518,20 +659,36 @@ impl Cloud189 {
 
     /// 对齐 Go Link()：getFileInfo -> downloadUrl -> 跟一次 302 拿最终直链
     pub async fn download(&self, e: &Entry) -> Result<DownloadInfo, String> {
-        let v = self
-            .request(
+        let v = if self.pc_session.is_some() {
+            let pc_query: Vec<(&str, String)> = vec![
+                ("fileId", e.fid.clone()),
+                ("dt", "3".into()),
+                ("flag", "1".into()),
+            ];
+            self.pc_request(
+                Method::GET,
+                "https://api.cloud.189.cn/getFileDownloadUrl.action",
+                &pc_query,
+                None,
+                false,
+            )
+            .await?
+        } else {
+            self.request(
                 Method::GET,
                 "https://cloud.189.cn/api/portal/getFileInfo.action",
                 Some(&[("fileId", e.fid.as_str())]),
                 false,
             )
-            .await?;
+            .await?
+        };
         let first_url = v
-            .get("downloadUrl")
+            .get("fileDownloadUrl")
+            .or_else(|| v.get("downloadUrl"))
             .and_then(|u| u.as_str())
             .unwrap_or("");
         if first_url.is_empty() {
-            return Err("189 未返回下载直链".into());
+            return Err(format!("189 未返回下载直链: {}", serde_json::to_string(&v).unwrap_or_default().chars().take(400).collect::<String>()));
         }
         // Go 版 downloadUrl 字段缺协议头，补 "https:"
         let full = if first_url.starts_with("http") {
@@ -562,41 +719,70 @@ impl Cloud189 {
     /// 对齐 Go MakeDir()：POST /api/open/file/createFolder.action
     pub async fn mkdir(&self, parent_fid: &str, name: &str) -> Result<(), String> {
         let pid = self.normalize_fid(parent_fid);
-        self.request_with_form(
-            Method::POST,
-            "https://cloud.189.cn/api/open/file/createFolder.action",
-            None,
-            Some(&[("parentFolderId", pid.as_str()), ("folderName", name)]),
-            false,
-        )
-        .await?;
+        if self.pc_session.is_some() {
+            let q: Vec<(&str, String)> = vec![
+                ("folderName", name.to_string()),
+                ("relativePath", String::new()),
+                ("parentFolderId", pid),
+            ];
+            self.pc_request(
+                Method::POST,
+                "https://api.cloud.189.cn/createFolder.action",
+                &q,
+                None,
+                false,
+            )
+            .await?;
+        } else {
+            self.request_with_form(
+                Method::POST,
+                "https://cloud.189.cn/api/open/file/createFolder.action",
+                None,
+                Some(&[("parentFolderId", pid.as_str()), ("folderName", name)]),
+                false,
+            )
+            .await?;
+        }
         Ok(())
     }
 
     /// 对齐 Go Rename()：文件走 renameFile.action，文件夹走 renameFolder.action
     pub async fn rename(&self, parent_fid: &str, e: &Entry, new_name: &str) -> Result<(), String> {
         let _ = parent_fid;
-        let (url, id_key, name_key) = if e.is_dir {
-            (
-                "https://cloud.189.cn/api/open/file/renameFolder.action",
-                "folderId",
-                "destFolderName",
-            )
+        if self.pc_session.is_some() {
+            let (url, id_key, name_key) = if e.is_dir {
+                ("https://api.cloud.189.cn/renameFolder.action", "folderId", "destFolderName")
+            } else {
+                ("https://api.cloud.189.cn/renameFile.action", "fileId", "destFileName")
+            };
+            let q: Vec<(&str, String)> = vec![
+                (id_key, e.fid.clone()),
+                (name_key, new_name.to_string()),
+            ];
+            self.pc_request(Method::POST, url, &q, None, false).await?;
         } else {
-            (
-                "https://cloud.189.cn/api/open/file/renameFile.action",
-                "fileId",
-                "destFileName",
+            let (url, id_key, name_key) = if e.is_dir {
+                (
+                    "https://cloud.189.cn/api/open/file/renameFolder.action",
+                    "folderId",
+                    "destFolderName",
+                )
+            } else {
+                (
+                    "https://cloud.189.cn/api/open/file/renameFile.action",
+                    "fileId",
+                    "destFileName",
+                )
+            };
+            self.request_with_form(
+                Method::POST,
+                url,
+                None,
+                Some(&[(id_key, e.fid.as_str()), (name_key, new_name)]),
+                false,
             )
-        };
-        self.request_with_form(
-            Method::POST,
-            url,
-            None,
-            Some(&[(id_key, e.fid.as_str()), (name_key, new_name)]),
-            false,
-        )
-        .await?;
+            .await?;
+        }
         Ok(())
     }
 
@@ -616,18 +802,34 @@ impl Cloud189 {
             "isFolder": if e.is_dir { 1 } else { 0 },
         }]))
         .map_err(|err| format!("189 序列化 taskInfos 失败: {err}"))?;
-        self.request_with_form(
-            Method::POST,
-            "https://cloud.189.cn/api/open/batch/createBatchTask.action",
-            None,
-            Some(&[
-                ("type", task_type),
-                ("targetFolderId", target_folder_id),
-                ("taskInfos", task_infos.as_str()),
-            ]),
-            false,
-        )
-        .await?;
+        if self.pc_session.is_some() {
+            let form: Vec<(&str, String)> = vec![
+                ("type", task_type.to_string()),
+                ("targetFolderId", target_folder_id.to_string()),
+                ("taskInfos", task_infos.clone()),
+            ];
+            self.pc_request(
+                Method::POST,
+                "https://api.cloud.189.cn/batch/createBatchTask.action",
+                &[],
+                Some(&form),
+                false,
+            )
+            .await?;
+        } else {
+            self.request_with_form(
+                Method::POST,
+                "https://cloud.189.cn/api/open/batch/createBatchTask.action",
+                None,
+                Some(&[
+                    ("type", task_type),
+                    ("targetFolderId", target_folder_id),
+                    ("taskInfos", task_infos.as_str()),
+                ]),
+                false,
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -1003,12 +1205,8 @@ fn hmac_sha1_hex(key: &[u8], data: &[u8]) -> String {
 
 /// 对齐 Go RsaEncode(data, j_rsakey, hex=false)：RSA-PKCS1v15 加密后 base64（不走 b64tohex）
 fn rsa_encrypt_b64(data: &[u8], j_rsakey: &str) -> Result<String, String> {
-    let pem_str = format!(
-        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
-        j_rsakey
-    );
-    let pub_key = RsaPublicKey::from_public_key_pem(&pem_str)
-        .map_err(|e| format!("189 上传公钥解析失败: {e}"))?;
+    let pub_key = parse_public_key(j_rsakey)
+        .map_err(|e| e.replace("189 公钥解析失败", "189 上传公钥解析失败"))?;
     let encrypted = pub_key
         .encrypt(&mut rand::thread_rng(), Pkcs1v15Encrypt, data)
         .map_err(|e| format!("189 上传 RSA 加密失败: {e}"))?;
@@ -1199,7 +1397,7 @@ fn aes128_encrypt_block(block: &mut [u8; 16], round_keys: &[[u8; 16]; 11]) {
 }
 
 /// 对齐 Go AesEncrypt()：PKCS7 填充 + AES-128 ECB（逐块独立加密，无 IV）
-fn aes_encrypt_ecb(data: &[u8], key: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn aes_encrypt_ecb(data: &[u8], key: &[u8]) -> Result<Vec<u8>, String> {
     if key.len() != 16 {
         return Err("189 上传加密密钥长度非法".into());
     }
@@ -1216,4 +1414,43 @@ fn aes_encrypt_ecb(data: &[u8], key: &[u8]) -> Result<Vec<u8>, String> {
         chunk.copy_from_slice(&block);
     }
     Ok(padded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 天翼服务端返回的真实公钥（单行 216 字符 base64，非 64 字符换行）
+    const REAL_PUBKEY: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCZLyV4gHNDUGJMZoOcYauxmNEsKrc0TlLeBEVVIIQNzG4WqjimceOj5R9ETwDeeSN3yejAKLGHgx83lyy2wBjvnbfm/nLObyWwQD/09CmpZdxoFYCH6rdDjRpwZOZ2nXSZpgkZXoOBkfNXNxnN74aXtho2dqBynTw3NFTWyQl8BQIDAQAB";
+
+    #[test]
+    fn parse_single_line_pubkey() {
+        // 回归测试：单行 base64 公钥必须能解析（曾报 PEM Base64 error）
+        assert!(parse_public_key(REAL_PUBKEY).is_ok());
+    }
+
+    #[test]
+    fn parse_pubkey_with_whitespace() {
+        // 服务端偶尔带换行/空格，应被过滤后正常解析
+        let with_ws = format!("  {}\n", REAL_PUBKEY);
+        assert!(parse_public_key(&with_ws).is_ok());
+    }
+
+    #[test]
+    fn encrypt_with_single_line_pubkey() {
+        // 端到端：用真实公钥加密不该失败
+        let rsa = rsa_encrypt_hex(b"test", REAL_PUBKEY);
+        assert!(rsa.is_ok(), "加密失败: {:?}", rsa.err());
+        assert!(!rsa.unwrap().is_empty());
+    }
+
+    #[test]
+    fn json_u64_accepts_number_and_string() {
+        // 天翼 API 的 size 可能是数字或字符串；字符串不能解析成 0
+        assert_eq!(json_u64(Some(&serde_json::json!(2158696196u64))), 2158696196);
+        assert_eq!(json_u64(Some(&serde_json::json!("2158696196"))), 2158696196);
+        assert_eq!(json_u64(Some(&serde_json::json!(" 42 "))), 42);
+        assert_eq!(json_u64(Some(&serde_json::json!("bad"))), 0);
+        assert_eq!(json_u64(None), 0);
+    }
 }

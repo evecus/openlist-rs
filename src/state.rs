@@ -4,6 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// 天翼云盘扫码会话表：token -> (会话, 创建时间 Unix 秒)
+type Cloud189QrSessions = Arc<
+    Mutex<HashMap<String, (Arc<crate::drivers::cloud189_qr::QrSession>, u64)>>,
+>;
+
 /// 目录列表内存缓存（参考 OpenList dirCache 设计）
 ///
 /// - 纯内存、不落盘，重启即清空
@@ -120,6 +125,8 @@ pub(crate) struct AppState {
     /// 活跃上传进度：key = 归一化路径，value = 已上传字节数
     /// /api/fs/put、/api/fs/form 写入，完成后移除；/api/fs/put/progress 轮询
     pub(crate) upload_progress: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU64>>>>,
+    /// 天翼云盘扫码登录会话：token -> (会话, 创建时间 Unix 秒)
+    pub(crate) cloud189_qr_sessions: Cloud189QrSessions,
 }
 
 impl AppState {
@@ -134,6 +141,7 @@ impl AppState {
             index: Arc::new(Mutex::new(HashMap::new())),
             list_cache: Arc::new(ListCache::new()),
             upload_progress: Arc::new(Mutex::new(HashMap::new())),
+            cloud189_qr_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

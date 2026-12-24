@@ -242,6 +242,10 @@ pub(crate) struct AddAccountReq {
     // weiyun：登录 cookie
     #[serde(default)]
     cookies: Option<String>,
+    // cloud189：扫码登录复用上面的 access_token / refresh_token 字段
+    // qr_redirect_url 为旧版一次性回调地址（兼容旧配置）
+    #[serde(default)]
+    qr_redirect_url: Option<String>,
     // onedrive：region（global/cn/us/de），root_path 复用上面的字段
     #[serde(default)]
     region: Option<String>,
@@ -648,12 +652,27 @@ pub(crate) async fn add_account(
             })
         }
         "cloud189" | "189" | "tianyi" => {
-            let (u, p) = userpass
-                .ok_or((StatusCode::BAD_REQUEST, "天翼云盘需要账号密码".to_string()))?;
+            let access = req.access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let refresh = req.refresh_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            // 兼容旧配置：qr_redirect_url 一次性已失效，但保留字段避免旧账号崩溃
+            let qr_redirect = req.qr_redirect_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let (u, p) = if access.is_empty() && qr_redirect.is_empty() {
+                userpass
+                    .ok_or((StatusCode::BAD_REQUEST, "天翼云盘需要账号密码（或扫码登录）".to_string()))?
+            } else {
+                // 扫码登录：账号密码可留空，用 token 换取会话
+                (
+                    req.username.clone().unwrap_or_default(),
+                    req.password.clone().unwrap_or_default(),
+                )
+            };
             ("cloud189", Credential::Cloud189 {
                 username: u,
                 password: p,
-                cookie: String::new(),
+                access_token: access.to_string(),
+                refresh_token: refresh.to_string(),
+                qr_redirect_url: qr_redirect.to_string(),
+                cookie: cookie.clone().unwrap_or_default(),
             })
         }
         "local" => {
@@ -1321,10 +1340,14 @@ pub(crate) async fn get_account_secret(
             out["authorization"] = json!(authorization);
             out["drive_type"] = json!(drive_type);
         }
-        Credential::Cloud189 { username, password, .. } => {
+        Credential::Cloud189 { username, password, access_token, refresh_token, qr_redirect_url, cookie } => {
             out["driver"] = json!("cloud189");
             out["username"] = json!(username);
             out["password"] = json!(password);
+            out["access_token"] = json!(access_token);
+            out["refresh_token"] = json!(refresh_token);
+            out["qr_redirect_url"] = json!(qr_redirect_url);
+            out["cookie"] = json!(cookie);
         }
         Credential::Local { root_path, recycle_bin_path, show_hidden, mkdir_perm } => {
             out["driver"] = json!("local");
@@ -2412,12 +2435,27 @@ pub(crate) async fn edit_account(
             })
         }
         "cloud189" | "189" | "tianyi" => {
-            let (u, p) = userpass
-                .ok_or((StatusCode::BAD_REQUEST, "天翼云盘需要账号密码".to_string()))?;
+            let access = req.access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let refresh = req.refresh_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            // 兼容旧配置：qr_redirect_url 一次性已失效，但保留字段避免旧账号崩溃
+            let qr_redirect = req.qr_redirect_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+            let (u, p) = if access.is_empty() && qr_redirect.is_empty() {
+                userpass
+                    .ok_or((StatusCode::BAD_REQUEST, "天翼云盘需要账号密码（或扫码登录）".to_string()))?
+            } else {
+                // 扫码登录：账号密码可留空，用 token 换取会话
+                (
+                    req.username.clone().unwrap_or_default(),
+                    req.password.clone().unwrap_or_default(),
+                )
+            };
             ("cloud189", Credential::Cloud189 {
                 username: u,
                 password: p,
-                cookie: String::new(),
+                access_token: access.to_string(),
+                refresh_token: refresh.to_string(),
+                qr_redirect_url: qr_redirect.to_string(),
+                cookie: cookie.clone().unwrap_or_default(),
             })
         }
         "local" => {
@@ -3002,6 +3040,95 @@ pub(crate) async fn patch_account_enabled(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("保存配置失败: {e}")))?;
     }
     Ok(Json(json!({ "id": id, "enabled": req.enabled })))
+}
+
+// ============================================================================
+// 天翼云盘（189）扫码登录（对齐 Go 版 189pc 的 getUUID / qrcodeLoginState）
+// 两段式：qr-begin 返回二维码内容 + token，qr-poll 轮询扫码结果并返回 redirectUrl。
+// ============================================================================
+
+const CLOUD189_QR_TTL_SECS: u64 = 5 * 60;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// POST /api/cloud189/qr-begin —— 获取扫码二维码
+pub(crate) async fn cloud189_qr_begin(
+    State(st): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let session = crate::drivers::cloud189_qr::QrSession::begin()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let token = uuid::Uuid::new_v4().to_string();
+    {
+        let mut map = st.cloud189_qr_sessions.lock().unwrap();
+        // 顺手清理过期会话
+        let now = now_secs();
+        map.retain(|_, (_, created)| now.saturating_sub(*created) < CLOUD189_QR_TTL_SECS);
+        map.insert(token.clone(), (Arc::new(session), now));
+    }
+    let qr_data = map_qr_data(&st, &token).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "扫码会话丢失".to_string(),
+        )
+    })?;
+    Ok(Json(json!({
+        "qr_data": qr_data,
+        "qr_token": token,
+    })))
+}
+
+fn map_qr_data(st: &AppState, token: &str) -> Option<String> {
+    let map = st.cloud189_qr_sessions.lock().unwrap();
+    map.get(token).map(|(s, _)| s.qr_data().to_string())
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Cloud189QrPollReq {
+    qr_token: String,
+}
+
+/// POST /api/cloud189/qr-poll —— 轮询扫码状态
+/// pending=等待扫码/确认；ok=成功并返回 redirect_url；expired/失败返回错误
+pub(crate) async fn cloud189_qr_poll(
+    State(st): State<AppState>,
+    Json(req): Json<Cloud189QrPollReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let session = {
+        let map = st.cloud189_qr_sessions.lock().unwrap();
+        match map.get(&req.qr_token) {
+            Some((s, created)) if now_secs().saturating_sub(*created) < CLOUD189_QR_TTL_SECS => {
+                s.clone()
+            }
+            _ => return Err((StatusCode::GONE, "二维码已过期，请刷新后重试".into())),
+        }
+    };
+    match session.check_state().await {
+        Ok(None) => Ok(Json(json!({ "status": "pending" }))),
+        Ok(Some(tokens)) => {
+            st.cloud189_qr_sessions
+                .lock()
+                .unwrap()
+                .remove(&req.qr_token);
+            Ok(Json(json!({
+                "status": "ok",
+                "access_token": tokens.access_token,
+                "refresh_token": tokens.refresh_token,
+            })))
+        }
+        Err(e) => {
+            st.cloud189_qr_sessions
+                .lock()
+                .unwrap()
+                .remove(&req.qr_token);
+            Err((StatusCode::BAD_GATEWAY, e))
+        }
+    }
 }
 
 // ============================================================================

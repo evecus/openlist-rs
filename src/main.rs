@@ -69,6 +69,9 @@ async fn main() {
         // 夸克/UC TV 扫码登录（添加存储时用）
         .route("/api/quark-tv/qr-begin", post(api::quark_tv_qr_begin))
         .route("/api/quark-tv/qr-poll", post(api::quark_tv_qr_poll))
+        // 天翼云盘扫码登录
+        .route("/api/cloud189/qr-begin", post(api::cloud189_qr_begin))
+        .route("/api/cloud189/qr-poll", post(api::cloud189_qr_poll))
         .route("/api/files", get(api::list_files))
         .route("/api/download", get(api::get_download))
         .route("/api/stream", get(api::stream_file))
