@@ -203,6 +203,7 @@ openlist-rs/
 │       ├── pan115_share.rs     115 分享（只读）
 │       └── ...                 百度、天翼、移动、迅雷、蓝奏云、OneDrive、Google Drive、S3、SFTP 等
 ├── web/                  Vue 3 + Vite 面板（登录页 / 文件浏览 / 视频播放器）
+├── luci-app-openlist-rs/ OpenWrt / LuCI 管理插件（rpcd + 页面 + ipk/apk 打包）
 └── .github/workflows/release.yml   推送 v* 标签自动构建 Linux amd64/arm64 发布
 ```
 
@@ -216,3 +217,19 @@ git push origin v0.1.0
 ```
 
 产物：`openlist-rs-linux-amd64.tar.gz` / `openlist-rs-linux-arm64.tar.gz`（附 sha256）。
+
+## OpenWrt / LuCI 插件
+
+`luci-app-openlist-rs/` 提供 LuCI 管理页面：`Services -> OpenList-rs`，可安装/校验程序二进制、管理 procd 服务、修改 `-a/-p/-d` 运行参数并查看日志。插件从上面的 release 资产下载二进制并校验 SHA256，WebUI 已嵌入二进制，无需单独部署。详见 [`luci-app-openlist-rs/README.md`](./luci-app-openlist-rs/README.md)。
+
+本地打包与校验：
+
+```
+cd luci-app-openlist-rs
+scripts/build-luci-package.sh 0.1.0 dist
+scripts/check.sh
+scripts/integration-check.sh
+scripts/release-check.sh 0.1.0 dist
+```
+
+根 CI 的 `luci` job 会执行静态检查与打包集成检查；推送 `v*` 标签时 `luci-release.yml` 会把 `.ipk` / `.apk` 发布到 Release。

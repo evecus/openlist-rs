@@ -1,0 +1,67 @@
+{
+	"admin/services/openlist-rs": {
+		"title": "OpenList-rs",
+		"order": 61,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-openlist-rs" ]
+		}
+	},
+	"admin/services/openlist-rs/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "openlist-rs/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-openlist-rs" ]
+		}
+	},
+	"admin/services/openlist-rs/core": {
+		"title": "Core",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "openlist-rs/core"
+		},
+		"depends": {
+			"acl": [ "luci-app-openlist-rs" ]
+		}
+	},
+	"admin/services/openlist-rs/config": {
+		"title": "Configuration",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "openlist-rs/config"
+		},
+		"depends": {
+			"acl": [ "luci-app-openlist-rs" ]
+		}
+	},
+	"admin/services/openlist-rs/logs": {
+		"title": "Logs",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "openlist-rs/logs"
+		},
+		"depends": {
+			"acl": [ "luci-app-openlist-rs" ]
+		}
+	},
+	"admin/services/openlist-rs/settings": {
+		"title": "Settings",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "openlist-rs/settings"
+		},
+		"depends": {
+			"acl": [ "luci-app-openlist-rs" ]
+		}
+	}
+}

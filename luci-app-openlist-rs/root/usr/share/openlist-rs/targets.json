@@ -1,0 +1,17 @@
+{
+	"schema_version": 1,
+	"targets": [
+		{
+			"rust_target": "x86_64-unknown-linux-musl",
+			"asset_name": "openlist-rs-linux-amd64",
+			"uname_arches": [ "x86_64", "amd64" ],
+			"aliases": [ "x86_64", "amd64" ]
+		},
+		{
+			"rust_target": "aarch64-unknown-linux-musl",
+			"asset_name": "openlist-rs-linux-arm64",
+			"uname_arches": [ "aarch64", "arm64" ],
+			"aliases": [ "aarch64", "arm64" ]
+		}
+	]
+}

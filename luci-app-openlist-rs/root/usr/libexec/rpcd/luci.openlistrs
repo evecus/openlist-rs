@@ -1,0 +1,1473 @@
+#!/bin/sh
+
+set -eu
+
+UCI_PACKAGE="openlist-rs"
+UCI_SECTION="main"
+BIN_PATH="${OPENLIST_BIN_PATH:-/usr/bin/openlist-rs}"
+TARGETS_FILE="${OPENLIST_TARGETS_FILE:-/usr/share/openlist-rs/targets.json}"
+DEFAULT_ADDR="0.0.0.0"
+DEFAULT_PORT="5244"
+# 数据目录必须持久：OpenWrt 上 /var 是指向 /tmp 的符号链接，
+# 放在 /var/lib 下每次重启都会丢失账号与面板密码。
+# 本机惯例（nikki / vnt2 / openlist go）也是 /etc/<应用名>/。
+DEFAULT_DATA_DIR="/etc/openlist-rs"
+DEFAULT_SERVICE_NAME="openlist-rs"
+# 仓库来源由构建时注入（UCI 配置 / core-repository 元数据文件），源码不写死
+DEFAULT_CORE_REPOSITORY=""
+CORE_REPOSITORY_FILE="${OPENLIST_CORE_REPOSITORY_FILE:-/usr/share/openlist-rs/core-repository}"
+GITHUB_API_BASE="https://api.github.com"
+TMP_ROOT="${TMPDIR:-/tmp}"
+PROGRESS_DIR="$TMP_ROOT/luci-openlist-rs"
+PROGRESS_LOG="$PROGRESS_DIR/core-progress.log"
+LOCK_DIR="$PROGRESS_DIR/core-operation.lock"
+LOCK_HELD=0
+
+ADDR="$DEFAULT_ADDR"
+PORT="$DEFAULT_PORT"
+DATA_DIR="$DEFAULT_DATA_DIR"
+LOG_SYSLOG=1
+CORE_REPOSITORY="$DEFAULT_CORE_REPOSITORY"
+CORE_TAG=""
+DOWNLOAD_PROXY=""
+DOWNLOAD_MIRROR=""
+GITHUB_TOKEN=""
+DOWNLOAD_ERROR=""
+DOWNLOAD_RC=""
+
+# ---------- JSON helpers ----------
+
+json_escape_stream() {
+	awk 'BEGIN { ORS = "" }
+	{
+		if (NR > 1)
+			printf "\\n";
+		for (i = 1; i <= length($0); i++) {
+			c = substr($0, i, 1);
+			if (c == "\\")
+				printf "\\\\";
+			else if (c == "\"")
+				printf "\\\"";
+			else if (c == "\t")
+				printf "\\t";
+			else if (c == "\r")
+				printf "\\r";
+			else
+				printf "%s", c;
+		}
+	}'
+}
+
+json_string() {
+	printf '"'
+	printf '%s' "$1" | json_escape_stream
+	printf '"'
+}
+
+json_file_string() {
+	printf '"'
+	if [ -r "$1" ]; then
+		json_escape_stream < "$1"
+	fi
+	printf '"'
+}
+
+json_bool() {
+	if [ "${1:-0}" = "1" ]; then
+		printf 'true'
+	else
+		printf 'false'
+	fi
+}
+
+json_field_string() {
+	printf '"%s":' "$1"
+	json_string "$2"
+}
+
+json_error() {
+	printf '{"ok":false,"code":'
+	json_string "$1"
+	printf ',"message":'
+	json_string "$2"
+	printf '}\n'
+}
+
+json_detailed_error() {
+	CODE="$1"
+	MESSAGE="$2"
+	STAGE="${3:-}"
+	DETAIL="${4:-}"
+
+	printf '{"ok":false,"code":'
+	json_string "$CODE"
+	printf ',"message":'
+	json_string "$MESSAGE"
+	if [ -n "$STAGE" ]; then
+		printf ',"stage":'
+		json_string "$STAGE"
+	fi
+	if [ -n "$DETAIL" ]; then
+		printf ',"detail":'
+		json_string "$DETAIL"
+	fi
+	printf '}\n'
+}
+
+# ---------- Input parsing ----------
+
+# Extract a scalar from the compact JSON object passed by rpcd on stdin.
+json_scalar() {
+	KEY="$1"
+	printf '%s' "$2" | awk -v key="$KEY" '
+		{
+			pos = index($0, "\"" key "\"");
+			if (pos == 0)
+				next;
+			value = substr($0, pos + length(key) + 2);
+			sub(/^[[:space:]]*:[[:space:]]*/, "", value);
+			if (substr(value, 1, 1) == "\"") {
+				value = substr(value, 2);
+				sub(/".*$/, "", value);
+			} else {
+				# A non-string value may be followed by other fields.
+				sub(/[,}].*$/, "", value);
+				gsub(/[[:space:]]/, "", value);
+			}
+			print value;
+			exit;
+		}
+	'
+}
+
+input_value() {
+	json_scalar "$1" "$2"
+}
+
+input_has_key() {
+	printf '%s' "$2" | grep -q "\"$1\"[[:space:]]*:"
+}
+
+input_bool() {
+	case "$(input_value "$1" "$2")" in
+		1|true|TRUE|yes|YES|on|ON) printf '1' ;;
+		*) printf '0' ;;
+	esac
+}
+
+safe_single_line_value() {
+	printf '%s' "${1:-}" | awk '/[\r\n]/ { exit 1 }'
+}
+
+# ---------- Settings / service ----------
+
+uci_get() {
+	if command -v uci >/dev/null 2>&1; then
+		uci -q get "$UCI_PACKAGE.$UCI_SECTION.$1" 2>/dev/null || printf '%s' "$2"
+	else
+		printf '%s' "$2"
+	fi
+}
+
+load_settings() {
+	ADDR="$(uci_get addr "$DEFAULT_ADDR")"
+	PORT="$(uci_get port "$DEFAULT_PORT")"
+	DATA_DIR="$(uci_get data_dir "$DEFAULT_DATA_DIR")"
+	CORE_REPOSITORY="$(uci_get core_repository "$DEFAULT_CORE_REPOSITORY")"
+	if [ -z "$CORE_REPOSITORY" ] && [ -r "$CORE_REPOSITORY_FILE" ]; then
+		read -r CORE_REPOSITORY < "$CORE_REPOSITORY_FILE" || true
+	fi
+	CORE_TAG="$(uci_get core_tag '')"
+	DOWNLOAD_PROXY="$(uci_get download_proxy '')"
+	DOWNLOAD_MIRROR="$(uci_get download_mirror '')"
+	GITHUB_TOKEN="$(uci_get github_token '')"
+	LOG_SYSLOG="$(uci_get log_syslog 1)"
+	case "$LOG_SYSLOG" in
+		0|off|false|no) LOG_SYSLOG=0 ;;
+		*) LOG_SYSLOG=1 ;;
+	esac
+	[ -n "$ADDR" ] || ADDR="$DEFAULT_ADDR"
+	[ -n "$PORT" ] || PORT="$DEFAULT_PORT"
+	[ -n "$DATA_DIR" ] || DATA_DIR="$DEFAULT_DATA_DIR"
+	[ -n "$CORE_REPOSITORY" ] || CORE_REPOSITORY="$DEFAULT_CORE_REPOSITORY"
+	detect_local_proxy
+}
+
+init_script() {
+	printf '/etc/init.d/%s' "$DEFAULT_SERVICE_NAME"
+}
+
+service_enabled() {
+	INIT="$(init_script)"
+	[ -x "$INIT" ] && "$INIT" enabled >/dev/null 2>&1
+}
+
+service_running() {
+	INIT="$(init_script)"
+	if [ -x "$INIT" ] && "$INIT" status >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v pgrep >/dev/null 2>&1 && pgrep -x openlist-rs >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+stop_service_if_running() {
+	INIT="$(init_script)"
+	if service_running; then
+		"$INIT" stop >/dev/null 2>&1 || return 1
+		WAIT_SLOTS=0
+		while [ "$WAIT_SLOTS" -lt 10 ]; do
+			service_running || return 0
+			sleep 1
+			WAIT_SLOTS=$((WAIT_SLOTS + 1))
+		done
+		printf 'timed out waiting for the old openlist-rs service instance to be removed\n' >&2
+		return 1
+	fi
+	return 0
+}
+
+syslog_service_event() {
+	command -v logger >/dev/null 2>&1 || return 0
+	logger -t luci-app-openlist-rs "$1" >/dev/null 2>&1 || true
+	return 0
+}
+
+run_service() {
+	load_settings
+	ACTION="$1"
+	INIT="$(init_script)"
+	case "$ACTION" in
+		start|restart|enable)
+			if [ ! -x "$BIN_PATH" ]; then
+				syslog_service_event "service $ACTION ignored: openlist-rs core is not installed"
+				json_error "core_not_installed" "Install the OpenList-rs core before using service controls"
+				return 1
+			fi
+			;;
+	esac
+	if [ ! -x "$INIT" ]; then
+		syslog_service_event "service $ACTION failed: init script not found: $INIT"
+		json_error "service_unavailable" "init script not found: $INIT"
+		return 1
+	fi
+	SERVICE_OUT="$(mktemp "$TMP_ROOT/luci-openlist-service.XXXXXX")"
+	if "$INIT" "$ACTION" >"$SERVICE_OUT" 2>&1; then
+		rm -f "$SERVICE_OUT"
+		syslog_service_event "service $ACTION succeeded"
+		printf '{"ok":true,"action":'
+		json_string "$ACTION"
+		printf '}\n'
+	else
+		MSG="$(sed -n '1,10p' "$SERVICE_OUT" 2>/dev/null | tr '\n' ' ')"
+		rm -f "$SERVICE_OUT"
+		SHORT_MSG="$(printf '%.200s' "${MSG:-service action failed}")"
+		syslog_service_event "service $ACTION failed: $SHORT_MSG"
+		json_error "service_failed" "${MSG:-service action failed}"
+		return 1
+	fi
+}
+
+webui_url() {
+	HOST="$1"
+	PORT_VALUE="$2"
+	case "$HOST" in
+		'0.0.0.0'|'::'|'[::]'|'') HOST="127.0.0.1" ;;
+	esac
+	case "$HOST" in
+		*:*)
+			case "$HOST" in
+				\[*\]) ;;
+				*) HOST="[$HOST]" ;;
+			esac
+			;;
+	esac
+	case "$PORT_VALUE" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	printf 'http://%s:%s/' "$HOST" "$PORT_VALUE"
+}
+
+is_loopback_host() {
+	case "$1" in
+		localhost|127.*|'::1'|'[::1]') return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+is_wildcard_host() {
+	case "$1" in
+		''|'0.0.0.0'|'::'|'[::]') return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+core_version() {
+	[ -x "$BIN_PATH" ] || return 1
+	"$BIN_PATH" --version 2>/dev/null | sed -n '1s/^[^ ]*[[:space:]]*\([^ ]*\).*/\1/p'
+}
+
+detect_uname_arch() {
+	if command -v uname >/dev/null 2>&1; then
+		uname -m 2>/dev/null || true
+	fi
+}
+
+detect_asset_name() {
+	ARCH="$(detect_uname_arch)"
+	[ -n "$ARCH" ] || return 1
+	awk -v arch="$ARCH" '
+		/"rust_target"/ {
+			line = $0; sub(/^[^:]*:[[:space:]]*"/, "", line); sub(/".*$/, "", line); target = line; next;
+		}
+		/"asset_name"/ {
+			line = $0; sub(/^[^:]*:[[:space:]]*"/, "", line); sub(/".*$/, "", line); asset = line; next;
+		}
+		/"uname_arches"/ {
+			line = $0; sub(/^[^:]*:[[:space:]]*/, "", line); gsub(/[]["[:space:]]/, "", line);
+			count = split(line, values, ",");
+			for (i = 1; i <= count; i++)
+				if (values[i] == arch) { print asset; exit; }
+		}
+	' "$TARGETS_FILE" 2>/dev/null
+}
+
+detect_rust_target() {
+	ARCH="$(detect_uname_arch)"
+	[ -n "$ARCH" ] || return 1
+	awk -v arch="$ARCH" '
+		/"rust_target"/ {
+			line = $0; sub(/^[^:]*:[[:space:]]*"/, "", line); sub(/".*$/, "", line); target = line; next;
+		}
+		/"uname_arches"/ {
+			line = $0; sub(/^[^:]*:[[:space:]]*/, "", line); gsub(/[]["[:space:]]/, "", line);
+			count = split(line, values, ",");
+			for (i = 1; i <= count; i++)
+				if (values[i] == arch) { print target; exit; }
+		}
+	' "$TARGETS_FILE" 2>/dev/null
+}
+
+emit_status() {
+	load_settings
+	ENABLED=0
+	RUNNING=0
+	INSTALLED=0
+	if [ -x "$BIN_PATH" ]; then INSTALLED=1; fi
+	if service_enabled; then ENABLED=1; fi
+	if service_running; then RUNNING=1; fi
+	WEBUI_URL="$(webui_url "$ADDR" "$PORT" 2>/dev/null || true)"
+	HOST="$ADDR"
+	VERSION="$(core_version 2>/dev/null || true)"
+	TARGET="$(detect_rust_target 2>/dev/null || true)"
+
+	printf '{'
+	printf '"ok":true,"backend":"rpcd",'
+	printf '"core":{"installed":'
+	json_bool "$INSTALLED"
+	printf ',"version":'
+	json_string "$VERSION"
+	printf ',"target":'
+	json_string "${TARGET:-unknown}"
+	printf ',"tag":'
+	json_string "$CORE_TAG"
+	printf ',"binary_path":'
+	json_string "$BIN_PATH"
+	printf '},'
+	json_field_string service "$DEFAULT_SERVICE_NAME"
+	printf ','
+	json_field_string addr "$ADDR"
+	printf ','
+	json_field_string port "$PORT"
+	printf ','
+	json_field_string data_dir "$DATA_DIR"
+	printf ',"service_status":{"running":'
+	json_bool "$RUNNING"
+	printf ',"enabled":'
+	json_bool "$ENABLED"
+	printf ',"init_script":'
+	json_string "$(init_script)"
+	printf '},'
+	printf '"webui":{"url":'
+	json_string "$WEBUI_URL"
+	printf ',"local_only":'
+	json_bool "$(is_loopback_host "$HOST" && printf 1 || printf 0)"
+	printf ',"wildcard":'
+	json_bool "$(is_wildcard_host "$HOST" && printf 1 || printf 0)"
+	printf '}}\n'
+}
+
+# ---------- Progress / lock ----------
+
+sanitize_progress_text() {
+	awk -v token="$GITHUB_TOKEN" -v proxy="$DOWNLOAD_PROXY" '
+		function redact(value, secret,    out, pos) {
+			if (secret == "")
+				return value;
+			out = "";
+			while ((pos = index(value, secret)) > 0) {
+				out = out substr(value, 1, pos - 1) "[redacted]";
+				value = substr(value, pos + length(secret));
+			}
+			return out value;
+		}
+		{
+			line = redact(redact($0, token), proxy);
+			gsub(/[[:cntrl:]]/, " ", line);
+			print line;
+		}
+	'
+}
+
+stat_mtime() {
+	stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || printf ''
+}
+
+file_size_bytes() {
+	[ -f "$1" ] || { printf '0'; return 0; }
+	wc -c < "$1" 2>/dev/null | awk '{ print $1 + 0 }'
+}
+
+prepare_progress_dir() {
+	if [ -L "$PROGRESS_DIR" ] || { [ -e "$PROGRESS_DIR" ] && [ ! -d "$PROGRESS_DIR" ]; }; then
+		return 1
+	fi
+	[ -d "$PROGRESS_DIR" ] || mkdir -p "$PROGRESS_DIR" 2>/dev/null || return 1
+	chmod 700 "$PROGRESS_DIR" 2>/dev/null || true
+	return 0
+}
+
+prepare_progress_file() {
+	prepare_progress_dir || return 1
+	if [ -L "$PROGRESS_LOG" ] || { [ -e "$PROGRESS_LOG" ] && [ ! -f "$PROGRESS_LOG" ]; }; then
+		rm -f "$PROGRESS_LOG" 2>/dev/null || return 1
+	fi
+	if [ "${1:-0}" = "1" ] || [ ! -e "$PROGRESS_LOG" ]; then
+		: > "$PROGRESS_LOG" 2>/dev/null || return 1
+	fi
+	[ ! -L "$PROGRESS_LOG" ] || return 1
+	chmod 600 "$PROGRESS_LOG" 2>/dev/null || true
+	return 0
+}
+
+progress_log() {
+	KIND="$1"
+	MESSAGE="$2"
+	TEXT="$(printf '%s' "$MESSAGE" | sanitize_progress_text)"
+	[ -n "$TEXT" ] || TEXT="-"
+	prepare_progress_file 0 || return 0
+	printf '[%s] %s %s\n' "$(date '+%H:%M:%S' 2>/dev/null || printf '--:--:--')" "$KIND" "$TEXT" >> "$PROGRESS_LOG" 2>/dev/null || true
+}
+
+progress_reset() {
+	prepare_progress_file 1 || return 0
+	progress_log "info" "$1"
+}
+
+progress_command() {
+	progress_log "command" "+ $1"
+}
+
+pid_is_running() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	kill -0 "$1" 2>/dev/null
+}
+
+acquire_lock() {
+	prepare_progress_dir || {
+		json_error "core_lock_failed" "failed to prepare core operation lock directory"
+		return 1
+	}
+	if [ -L "$LOCK_DIR" ] || { [ -e "$LOCK_DIR" ] && [ ! -d "$LOCK_DIR" ]; }; then
+		json_error "core_lock_failed" "core operation lock path is not a directory"
+		return 1
+	fi
+
+	if mkdir "$LOCK_DIR" 2>/dev/null; then
+		LOCK_HELD=1
+	else
+		# A previous operation may have removed its pid file but left the
+		# directory behind (rmdir can fail on some filesystems). Take over a
+		# stale lock only when no live process owns it.
+		LOCK_PID="$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)"
+		if pid_is_running "$LOCK_PID"; then
+			progress_log "error" "another core operation is already running"
+			json_error "core_operation_busy" "another OpenList-rs core operation is already running"
+			return 1
+		fi
+		if ! printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null; then
+			json_error "core_lock_failed" "failed to write core operation lock"
+			return 1
+		fi
+		LOCK_HELD=1
+	fi
+
+	chmod 700 "$LOCK_DIR" 2>/dev/null || true
+	return 0
+}
+
+release_lock() {
+	if [ "${LOCK_HELD:-0}" = "1" ]; then
+		rm -f "$LOCK_DIR/pid" 2>/dev/null || true
+		rmdir "$LOCK_DIR" 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+
+run_with_core_lock() {
+	acquire_lock || return 1
+	trap 'release_lock; exit 1' HUP INT TERM
+	ACTION_RC=0
+	"$@" || ACTION_RC="$?"
+	release_lock
+	trap - HUP INT TERM
+	return "$ACTION_RC"
+}
+
+emit_core_progress() {
+	if ! prepare_progress_file 0; then
+		printf '{"ok":true,"path":'
+		json_string "$PROGRESS_LOG"
+		printf ',"mtime":"","size":"0","text":""}\n'
+		return 0
+	fi
+	printf '{"ok":true,"path":'
+	json_string "$PROGRESS_LOG"
+	printf ',"mtime":'
+	json_string "$(stat_mtime "$PROGRESS_LOG")"
+	printf ',"size":'
+	json_string "$(file_size_bytes "$PROGRESS_LOG")"
+	printf ',"text":'
+	json_file_string "$PROGRESS_LOG"
+	printf '}\n'
+}
+
+# ---------- Download / archive ----------
+
+require_download_transport() {
+	if command -v curl >/dev/null 2>&1; then
+		return 0
+	fi
+	if [ -n "$DOWNLOAD_PROXY" ] || [ -n "$GITHUB_TOKEN" ]; then
+		json_error "curl_required" "curl is required when a download proxy or GitHub token is configured"
+		return 1
+	fi
+	if command -v uclient-fetch >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+		return 0
+	fi
+	json_error "download_transport_missing" "curl, wget or uclient-fetch is required to download the core"
+	return 1
+}
+
+# Prefix a GitHub release URL with the configured mirror, if any.
+# Only applies to the archive; checksum sidecars always use the official URL.
+mirror_url() {
+	OFFICIAL="$1"
+	if [ -n "$DOWNLOAD_MIRROR" ]; then
+		printf '%s%s' "$DOWNLOAD_MIRROR" "$OFFICIAL"
+	else
+		printf '%s' "$OFFICIAL"
+	fi
+}
+
+# 内置 GitHub 加速镜像前缀（兜底用；用户配置的镜像始终优先）。
+# 可用镜像会随网络环境变化，保持单一可替换的列表。
+BUILTIN_MIRRORS="https://ghfast.top/ https://gh-proxy.com/"
+
+# 下载 GitHub 产物。优先级：
+#   1) 首选 URL —— 用户配了镜像就用用户镜像，否则官方直连(+自动探测的代理)
+#   2) 内置镜像逐个兜底 —— 始终基于官方原始 URL，避免与用户镜像前缀叠加
+# 成功返回 0，失败返回 1 并把最后错误留在 DOWNLOAD_ERROR。
+download_github_asset() {
+	PREFERRED_URL="$1"
+	CANONICAL_URL="$2"
+	OUT="$3"
+	ALLOW_MIRROR="${4:-1}"
+
+	# 首选 URL：官方域名走代理，镜像域名直连（镜像本身是国内加速，套代理会 TLS 失败）
+	NO_PROXY_FOR_URL=1
+	case "$PREFERRED_URL" in
+		https://github.com/*|http://github.com/*) NO_PROXY_FOR_URL=0 ;;
+	esac
+	progress_log "info" "download from primary source"
+	if download_to_file "$PREFERRED_URL" "$OUT"; then
+		return 0
+	fi
+	PRIMARY_ERROR="$DOWNLOAD_ERROR"
+
+	# SHA256 校验文件必须来自官方，不能走镜像：否则镜像同时篡改归档+校验和，
+	# 校验形同虚设。归档允许镜像回退（有官方 SHA 兜底）。
+	if [ "$ALLOW_MIRROR" != "1" ]; then
+		DOWNLOAD_ERROR="$PRIMARY_ERROR (mirror fallback disabled for checksum)"
+		return 1
+	fi
+
+	# 用户若配了镜像且它失败，也回退到内置镜像（基于官方 URL，不叠加前缀）。
+	for PREFIX in $BUILTIN_MIRRORS; do
+		# 用户镜像本身就是内置镜像之一时，避免重复请求同一地址
+		case "$PREFERRED_URL" in
+			"${PREFIX}"*) continue ;;
+		esac
+		MIRRORED="${PREFIX}${CANONICAL_URL}"
+		progress_log "info" "primary failed (${PRIMARY_ERROR}), trying mirror ${PREFIX}"
+		NO_PROXY_FOR_URL=1  # 内置镜像直连，不走代理
+		if download_to_file "$MIRRORED" "$OUT"; then
+			return 0
+		fi
+	done
+
+	DOWNLOAD_ERROR="${PRIMARY_ERROR} (mirror fallback also failed)"
+	return 1
+}
+
+# 自动探测本机代理（OpenWrt 上常跑 Clash/Nikki/passwall 等，浏览器走代理所以流畅，
+# 但 curl 直连会拿到 fake-ip（如 198.18.0.20）导致超时）。
+# 注意：全局代理/透明代理只接管过路流量，不接管路由器自身进程发出的请求，
+# 因此脚本必须显式走代理。仅当用户未手动配置时探测。
+# 探测方式：用代理实际访问一次 GitHub，成功才采用。
+# 不用 nc -z：BusyBox nc 不支持 -z（实测无效）。
+detect_local_proxy() {
+	[ -z "$DOWNLOAD_PROXY" ] || return 0
+	command -v curl >/dev/null 2>&1 || return 0
+	for CANDIDATE in "http://127.0.0.1:7890" "socks5://127.0.0.1:1080"; do
+		if curl -sI --connect-timeout 5 --max-time 10 -x "$CANDIDATE" \
+			"https://github.com" -o /dev/null 2>/dev/null; then
+			DOWNLOAD_PROXY="$CANDIDATE"
+			progress_log "info" "auto-detected local proxy $DOWNLOAD_PROXY"
+			return 0
+		fi
+	done
+	return 0
+}
+
+# 把 curl 退出码翻译成可诊断的信息（路由器用户需要知道是超时还是别的）
+curl_error_detail() {
+	case "$1" in
+		6) printf 'could not resolve host (DNS)' ;;
+		7) printf 'could not connect to server' ;;
+		28) printf 'timeout (connect or transfer)' ;;
+		35|60) printf 'TLS/SSL error' ;;
+		22) printf 'server returned an HTTP error' ;;
+		*) printf 'curl exit code %s' "$1" ;;
+	esac
+}
+
+# 单次下载尝试，结果写入 OUT，退出码放 DOWNLOAD_RC。
+# 镜像 URL 是给国内直连用的，套代理反而失败（实测 rc=35）；
+# 下载镜像时调用方设 NO_PROXY_FOR_URL=1 跳过代理。
+download_attempt() {
+	URL="$1"
+	OUT="$2"
+	PROXY_TO_USE="$DOWNLOAD_PROXY"
+	[ "${NO_PROXY_FOR_URL:-0}" = "1" ] && PROXY_TO_USE=""
+
+	if command -v curl >/dev/null 2>&1; then
+		if [ -n "$PROXY_TO_USE" ] && [ -n "$GITHUB_TOKEN" ]; then
+			curl -fsSL --connect-timeout 15 --max-time 300 -x "$PROXY_TO_USE" \
+				-H "Authorization: Bearer $GITHUB_TOKEN" -o "$OUT" "$URL" 2>/dev/null
+		elif [ -n "$PROXY_TO_USE" ]; then
+			curl -fsSL --connect-timeout 15 --max-time 300 -x "$PROXY_TO_USE" -o "$OUT" "$URL" 2>/dev/null
+		elif [ -n "$GITHUB_TOKEN" ]; then
+			curl -fsSL --connect-timeout 15 --max-time 300 \
+				-H "Authorization: Bearer $GITHUB_TOKEN" -o "$OUT" "$URL" 2>/dev/null
+		else
+			curl -fsSL --connect-timeout 15 --max-time 300 -o "$OUT" "$URL" 2>/dev/null
+		fi
+		DOWNLOAD_RC="$?"
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -O "$OUT" "$URL" 2>/dev/null
+		DOWNLOAD_RC="$?"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O "$OUT" "$URL" 2>/dev/null
+		DOWNLOAD_RC="$?"
+	else
+		DOWNLOAD_RC="1"
+	fi
+}
+
+# 下载文件到 OUT。网络抖动/超时自动重试（共 3 次），错误信息带可诊断原因。
+download_to_file() {
+	URL="$1"
+	OUT="$2"
+	DOWNLOAD_ERROR=""
+	DOWNLOAD_RC=""
+	ATTEMPT=1
+	MAX_ATTEMPTS=3
+
+	while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+		rm -f "$OUT"
+		download_attempt "$URL" "$OUT"
+		if [ "$DOWNLOAD_RC" -eq 0 ] && [ -s "$OUT" ]; then
+			return 0
+		fi
+		# 4xx/5xx（curl 22）是永久性错误，重试无意义
+		if [ "$DOWNLOAD_RC" -eq 22 ]; then
+			break
+		fi
+		if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+			progress_log "info" "download attempt $ATTEMPT failed (rc=$DOWNLOAD_RC), retrying..."
+			sleep 2
+		fi
+		ATTEMPT=$((ATTEMPT + 1))
+	done
+
+	if [ "$DOWNLOAD_RC" -ne 0 ]; then
+		if command -v curl >/dev/null 2>&1; then
+			DOWNLOAD_ERROR="$(curl_error_detail "$DOWNLOAD_RC") ($DOWNLOAD_RC)"
+		else
+			DOWNLOAD_ERROR="download failed with exit code $DOWNLOAD_RC"
+		fi
+	else
+		DOWNLOAD_ERROR="downloaded file is empty"
+	fi
+	return 1
+}
+
+download_stdout() {
+	URL="$1"
+	# latest 解析也必须走代理：路由器上 github/api 域名常被 DNS 污染成 fake-ip，
+	# 直连会超时导致 tag_resolve_failed（用户点安装内核失败的根因）。
+	PROXY_TO_USE="$DOWNLOAD_PROXY"
+	[ "${NO_PROXY_FOR_URL:-0}" = "1" ] && PROXY_TO_USE=""
+	if command -v curl >/dev/null 2>&1; then
+		if [ -n "$PROXY_TO_USE" ] && [ -n "$GITHUB_TOKEN" ]; then
+			curl -fsSL --connect-timeout 10 --max-time 60 -x "$PROXY_TO_USE" -H "Authorization: Bearer $GITHUB_TOKEN" "$URL" 2>/dev/null
+		elif [ -n "$PROXY_TO_USE" ]; then
+			curl -fsSL --connect-timeout 10 --max-time 60 -x "$PROXY_TO_USE" "$URL" 2>/dev/null
+		elif [ -n "$GITHUB_TOKEN" ]; then
+			curl -fsSL --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $GITHUB_TOKEN" "$URL" 2>/dev/null
+		else
+			curl -fsSL --connect-timeout 10 --max-time 60 "$URL" 2>/dev/null
+		fi
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -O - "$URL" 2>/dev/null
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O - "$URL" 2>/dev/null
+	else
+		return 1
+	fi
+}
+
+# Resolve the final URL after redirects, used to extract the tag from
+# github.com/<repo>/releases/latest when the API is unavailable.
+resolve_redirect() {
+	URL="$1"
+	# 同 download_stdout：latest 重定向解析也走代理
+	PROXY_TO_USE="$DOWNLOAD_PROXY"
+	[ "${NO_PROXY_FOR_URL:-0}" = "1" ] && PROXY_TO_USE=""
+	if command -v curl >/dev/null 2>&1; then
+		if [ -n "$PROXY_TO_USE" ] && [ -n "$GITHUB_TOKEN" ]; then
+			curl -sL -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 30 \
+				-x "$PROXY_TO_USE" -H "Authorization: Bearer $GITHUB_TOKEN" "$URL" 2>/dev/null
+		elif [ -n "$PROXY_TO_USE" ]; then
+			curl -sL -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 30 \
+				-x "$PROXY_TO_USE" "$URL" 2>/dev/null
+		elif [ -n "$GITHUB_TOKEN" ]; then
+			curl -sL -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 30 \
+				-H "Authorization: Bearer $GITHUB_TOKEN" "$URL" 2>/dev/null
+		else
+			curl -sL -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 30 "$URL" 2>/dev/null
+		fi
+	elif command -v wget >/dev/null 2>&1; then
+		wget -S -q -O /dev/null "$URL" 2>&1 | sed -n 's/^ *Location: //p' | tail -n 1
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -O /dev/null "$URL" 2>&1 | sed -n 's/^ *Location: //p' | tail -n 1
+	else
+		return 1
+	fi
+}
+
+resolve_version_tag() {
+	REQUESTED="${1:-}"
+	# 大小写不敏感：前端输入框用户可能填 "Latest"/"LATEST"，都当 latest 解析。
+	# 否则会把 "Latest" 当成真实 tag 拼 URL → 404（HTTP 22）。
+	REQUESTED_LOWER="$(printf '%s' "$REQUESTED" | tr 'A-Z' 'a-z')"
+	[ -n "$REQUESTED" ] && [ "$REQUESTED_LOWER" != "latest" ] && {
+		printf '%s' "$REQUESTED"
+		return 0
+	}
+
+	# Try the API first; it gives a clean tag_name when available.
+	API_URL="$GITHUB_API_BASE/repos/$CORE_REPOSITORY/releases/latest"
+	JSON="$(download_stdout "$API_URL" 2>/dev/null || true)"
+	TAG="$(printf '%s' "$JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p')"
+
+	# Fallback: github.com/releases/latest redirects to .../tag/<tag>.
+	# This host is more likely reachable (and mirror-friendly) than api.github.com.
+	if [ -z "$TAG" ]; then
+		LATEST_URL="$(mirror_url "https://github.com/$CORE_REPOSITORY/releases/latest")"
+		EFFECTIVE="$(resolve_redirect "$LATEST_URL" 2>/dev/null || true)"
+		TAG="$(printf '%s' "$EFFECTIVE" | sed -n 's#.*/releases/tag/\([^/?#]*\).*#\1#p' | sed -n '1p')"
+	fi
+
+	[ -n "$TAG" ] || {
+		DOWNLOAD_ERROR="could not resolve the latest release tag from GitHub"
+		return 1
+	}
+	printf '%s' "$TAG"
+}
+
+verify_sha256_sidecar() {
+	ARCHIVE="$1"
+	SHA_FILE="$2"
+	EXPECTED="$(awk 'NR == 1 { print $1 }' "$SHA_FILE" 2>/dev/null || true)"
+	case "$EXPECTED" in
+		''|*[!0-9a-fA-F]*)
+			return 1
+			;;
+	esac
+	[ "${#EXPECTED}" -eq 64 ] || return 1
+	ACTUAL="$(sha256sum "$ARCHIVE" 2>/dev/null | awk '{ print $1 }')"
+	[ "$ACTUAL" = "$EXPECTED" ]
+}
+
+validate_safe_archive() {
+	ARCHIVE="$1"
+	tar -tzf "$ARCHIVE" >/dev/null 2>&1 || return 1
+	tar -tvzf "$ARCHIVE" 2>/dev/null | awk '
+		{
+			type = substr($0, 1, 1);
+			name = $NF;
+			sub(/^\.\//, "", name);
+			if (name == "./" || name == "openlist-rs/")
+				next;
+			if (name == "openlist-rs" && type == "-")
+				next;
+			bad = 1;
+		}
+		END { exit bad ? 1 : 0 }
+	'
+}
+
+valid_release_tag() {
+	case "${1:-}" in
+		''|*[!A-Za-z0-9._-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+core_error() {
+	CODE="$1"
+	MESSAGE="$2"
+	STAGE="${3:-}"
+	DETAIL="${4:-}"
+	SAFE_MESSAGE="$(printf '%s' "$MESSAGE" | sanitize_progress_text | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+	SAFE_DETAIL="$(printf '%s' "$DETAIL" | sanitize_progress_text | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+	progress_log "error" "$SAFE_MESSAGE"
+	json_detailed_error "$CODE" "$SAFE_MESSAGE" "$STAGE" "$SAFE_DETAIL"
+}
+
+extract_binary() {
+	ARCHIVE="$1"
+	DEST_DIR="$2"
+	tar -xzf "$ARCHIVE" -C "$DEST_DIR" openlist-rs 2>/dev/null || return 1
+	[ -f "$DEST_DIR/openlist-rs" ] || return 1
+}
+
+install_binary_from_dir() {
+	SRC_DIR="$1"
+	# Release archives carry an official SHA256 digest; uploads are the user's
+	# own file. No ELF magic check here: it is not a security boundary, and
+	# BusyBox od/dd variants have repeatedly caused false rejections.
+	# Only require a non-empty file (below); a wrong binary simply fails to run.
+	if [ ! -f "$SRC_DIR/openlist-rs" ] || [ ! -s "$SRC_DIR/openlist-rs" ]; then
+		progress_log "error" "install step: extracted binary is missing or empty"
+		return 1
+	fi
+	if ! stop_service_if_running; then
+		progress_log "error" "install step: could not stop the running service"
+		return 1
+	fi
+	if ! mkdir -p "$(dirname "$BIN_PATH")"; then
+		progress_log "error" "install step: could not create directory $(dirname "$BIN_PATH")"
+		return 1
+	fi
+	if ! cp "$SRC_DIR/openlist-rs" "$SRC_DIR/openlist-rs.install"; then
+		progress_log "error" "install step: copy to staging file failed in $SRC_DIR"
+		return 1
+	fi
+	if ! chmod 755 "$SRC_DIR/openlist-rs.install"; then
+		progress_log "error" "install step: chmod staging file failed"
+		return 1
+	fi
+	# mv across filesystems (/tmp -> /usr) can fail; fall back to cp+rm.
+	if ! mv "$SRC_DIR/openlist-rs.install" "$BIN_PATH" 2>/dev/null; then
+		progress_log "info" "install step: mv failed, retrying with cp to $BIN_PATH"
+		if ! cp "$SRC_DIR/openlist-rs.install" "$BIN_PATH"; then
+			progress_log "error" "install step: copy to $BIN_PATH failed (check disk space and /usr writability)"
+			return 1
+		fi
+		if ! chmod 755 "$BIN_PATH"; then
+			progress_log "error" "install step: chmod $BIN_PATH failed"
+			return 1
+		fi
+		rm -f "$SRC_DIR/openlist-rs.install" 2>/dev/null || true
+	fi
+	return 0
+}
+
+install_from_release() {
+	TAG="$1"
+	if ! valid_release_tag "$TAG"; then
+		core_error "invalid_tag" "release tag contains unsupported characters" "prepare_download"
+		return 1
+	fi
+	load_settings
+
+	require_download_transport || return 1
+	ASSET="$(detect_asset_name 2>/dev/null || true)"
+	if [ -z "$ASSET" ]; then
+		core_error "unsupported_target" "No OpenList-rs release asset is mapped for this device architecture" "prepare_download" "$(detect_uname_arch || true)"
+		return 1
+	fi
+	progress_log "info" "release $TAG, asset $ASSET"
+
+	WORK_DIR="$(mktemp -d "$TMP_ROOT/luci-openlist-download.XXXXXX")" || {
+		core_error "prepare_failed" "could not create a temporary download directory" "prepare_download"
+		return 1
+	}
+	ARCHIVE="$WORK_DIR/$ASSET.tar.gz"
+	SHA_FILE="$ARCHIVE.sha256"
+	BASE_URL="https://github.com/$CORE_REPOSITORY/releases/download/$TAG"
+
+	ARCHIVE_OFFICIAL="$BASE_URL/$ASSET.tar.gz"
+	ARCHIVE_URL="$(mirror_url "$ARCHIVE_OFFICIAL")"
+	SHA_URL="$BASE_URL/$ASSET.tar.gz.sha256"
+	progress_log "info" "downloading $ASSET.tar.gz"
+	if ! download_github_asset "$ARCHIVE_URL" "$ARCHIVE_OFFICIAL" "$ARCHIVE"; then
+		core_error "download_failed" "failed to download the release archive: ${DOWNLOAD_ERROR:-unknown error}" "download" "$ARCHIVE_URL"
+		rm -rf "$WORK_DIR"
+		return 1
+	fi
+	progress_log "info" "downloading $ASSET.tar.gz.sha256 (official)"
+	# 第 4 参数 0：校验文件只走官方，禁止镜像回退（防篡改）
+	if ! download_github_asset "$SHA_URL" "$SHA_URL" "$SHA_FILE" 0; then
+		core_error "checksum_download_failed" "failed to download the release checksum: ${DOWNLOAD_ERROR:-unknown error}" "verify" "$SHA_URL"
+		rm -rf "$WORK_DIR"
+		return 1
+	fi
+	if ! verify_sha256_sidecar "$ARCHIVE" "$SHA_FILE"; then
+		core_error "checksum_mismatch" "release archive checksum does not match the published SHA256 digest" "verify"
+		rm -rf "$WORK_DIR"
+		return 1
+	fi
+	progress_log "info" "checksum verified"
+	if ! validate_safe_archive "$ARCHIVE"; then
+		core_error "archive_unsafe" "release archive contains unexpected entries" "verify"
+		rm -rf "$WORK_DIR"
+		return 1
+	fi
+	if ! extract_binary "$ARCHIVE" "$WORK_DIR"; then
+		core_error "extract_failed" "could not extract openlist-rs from the release archive" "install"
+		rm -rf "$WORK_DIR"
+		return 1
+	fi
+	if ! install_binary_from_dir "$WORK_DIR"; then
+		core_error "install_failed" "could not install the openlist-rs binary to $BIN_PATH" "install"
+		rm -rf "$WORK_DIR"
+		return 1
+	fi
+
+	if command -v uci >/dev/null 2>&1; then
+		uci -q set "$UCI_PACKAGE.$UCI_SECTION.core_tag=$TAG" 2>/dev/null || true
+		uci -q commit "$UCI_PACKAGE" >/dev/null 2>&1 || true
+	fi
+	rm -rf "$WORK_DIR"
+	progress_log "info" "installed openlist-rs $TAG"
+	return 0
+}
+
+emit_core_install_locked() {
+	INPUT="$(cat)"
+	REQUESTED="$(input_value tag "$INPUT")"
+	load_settings
+	progress_reset "install requested"
+	TAG="$(resolve_version_tag "$REQUESTED" 2>/dev/null || true)"
+	if [ -z "$TAG" ]; then
+		core_error "tag_resolve_failed" "${DOWNLOAD_ERROR:-could not resolve the release tag}" "prepare_download"
+		return 1
+	fi
+	if install_from_release "$TAG"; then
+		printf '{"ok":true,"tag":'
+		json_string "$TAG"
+		printf ',"message":'
+		json_string "openlist-rs core installed"
+		printf '}\n'
+		return 0
+	fi
+	return 1
+}
+
+emit_core_install() {
+	run_with_core_lock emit_core_install_locked
+}
+
+emit_core_reinstall_locked() {
+	if [ ! -x "$BIN_PATH" ]; then
+		json_error "core_not_installed" "Install the OpenList-rs core before running a repair reinstall"
+		return 1
+	fi
+	load_settings
+	progress_reset "repair reinstall requested"
+	TAG="$CORE_TAG"
+	if [ -z "$TAG" ]; then
+		TAG="$(resolve_version_tag latest 2>/dev/null || true)"
+	fi
+	if [ -z "$TAG" ]; then
+		core_error "tag_resolve_failed" "${DOWNLOAD_ERROR:-could not resolve the release tag}" "prepare_download"
+		return 1
+	fi
+	if install_from_release "$TAG"; then
+		printf '{"ok":true,"tag":'
+		json_string "$TAG"
+		printf ',"message":'
+		json_string "openlist-rs core reinstalled"
+		printf '}\n'
+		return 0
+	fi
+	return 1
+}
+
+emit_core_reinstall() {
+	run_with_core_lock emit_core_reinstall_locked
+}
+
+valid_upload_path() {
+	PATH_VALUE="$1"
+	case "$PATH_VALUE" in
+		/tmp/openlist-core-upload-*) ;;
+		*) return 1 ;;
+	esac
+	case "$PATH_VALUE" in
+		*..*|*/*/*/*) return 1 ;;
+	esac
+	[ -f "$PATH_VALUE" ] && [ ! -L "$PATH_VALUE" ] && [ -s "$PATH_VALUE" ]
+}
+
+valid_data_dir() {
+	PATH_VALUE="$1"
+	case "$PATH_VALUE" in
+		/*) ;;
+		*) return 1 ;;
+	esac
+	case "$PATH_VALUE" in
+		*'/../'*|*'/..'|'/') return 1 ;;
+	esac
+	case "$PATH_VALUE" in
+		# /etc 只精确放行本应用目录：该函数同时是删除数据目录（rm -rf）的安全闸门，
+		# 放开整个 /etc/* 会允许删掉 /etc/init.d 之类的系统目录。
+		/etc/openlist-rs) return 0 ;;
+		/var/lib/*|/mnt/*|/overlay/*|/srv/*|/opt/*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+valid_addr() {
+	VALUE="${1:-}"
+	[ -n "$VALUE" ] || return 1
+	case "$VALUE" in
+		*'['*|*']'*|*:*)
+			PLAIN="$(printf '%s' "$VALUE" | tr -d '[]')"
+			printf '%s' "$PLAIN" | grep -Eq '^[A-Fa-f0-9:.]+$'
+			;;
+		*)
+			printf '%s' "$VALUE" | grep -Eq '^[A-Za-z0-9_.-]+$'
+			;;
+	esac
+}
+
+valid_port() {
+	case "${1:-}" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+emit_core_upload_install_locked() {
+	INPUT="$(cat)"
+	UPLOAD_PATH="$(input_value path "$INPUT")"
+	load_settings
+	progress_reset "upload install requested"
+
+	if ! valid_upload_path "$UPLOAD_PATH"; then
+		json_error "invalid_upload_path" "upload path must be a regular file under /tmp/openlist-core-upload-*"
+		return 1
+	fi
+
+	WORK_DIR="$(mktemp -d "$TMP_ROOT/luci-openlist-upload.XXXXXX")" || {
+		json_error "prepare_failed" "could not create a temporary upload directory"
+		return 1
+	}
+	if tar -tzf "$UPLOAD_PATH" >/dev/null 2>&1; then
+		if ! validate_safe_archive "$UPLOAD_PATH"; then
+			json_error "uploaded_archive_unsafe" "uploaded archive contains unexpected entries"
+			rm -rf "$WORK_DIR"
+			return 1
+		fi
+		if ! extract_binary "$UPLOAD_PATH" "$WORK_DIR"; then
+			json_error "uploaded_archive_unsafe" "could not extract openlist-rs from the uploaded archive"
+			rm -rf "$WORK_DIR"
+			return 1
+		fi
+	elif cp "$UPLOAD_PATH" "$WORK_DIR/openlist-rs" 2>/dev/null; then
+		:
+	else
+		json_error "invalid_upload_file" "uploaded file is neither a gzip archive nor a binary"
+		rm -rf "$WORK_DIR"
+		return 1
+	fi
+
+	if ! install_binary_from_dir "$WORK_DIR"; then
+		json_error "install_failed" "could not install the uploaded openlist-rs binary"
+		rm -rf "$WORK_DIR"
+		return 1
+	fi
+	rm -rf "$WORK_DIR"
+	progress_log "info" "installed uploaded openlist-rs binary"
+	printf '{"ok":true,"message":'
+	json_string "uploaded openlist-rs binary installed"
+	printf '}\n'
+}
+
+emit_core_upload_install() {
+	run_with_core_lock emit_core_upload_install_locked
+}
+
+emit_core_remove_locked() {
+	INPUT="$(cat)"
+	REMOVE_DATA="$(input_bool remove_data_dir "$INPUT")"
+	load_settings
+
+	if [ "$REMOVE_DATA" = "1" ] && ! valid_data_dir "$DATA_DIR"; then
+		json_error "unsafe_data_dir" "refusing to remove an unsafe data directory: $DATA_DIR"
+		return 1
+	fi
+
+	progress_reset "core removal requested"
+	INIT="$(init_script)"
+	if [ -x "$INIT" ]; then
+		"$INIT" disable >/dev/null 2>&1 || true
+		"$INIT" stop >/dev/null 2>&1 || true
+	fi
+	rm -f "$BIN_PATH" || {
+		json_error "remove_failed" "could not remove $BIN_PATH"
+		return 1
+	}
+	if [ "$REMOVE_DATA" = "1" ]; then
+		rm -rf "$DATA_DIR" || {
+			json_error "remove_failed" "could not remove data directory $DATA_DIR"
+			return 1
+		}
+	fi
+	progress_log "info" "openlist-rs core removed"
+	printf '{"ok":true,"data_dir_removed":'
+	json_bool "$REMOVE_DATA"
+	printf '}\n'
+}
+
+emit_core_remove() {
+	run_with_core_lock emit_core_remove_locked
+}
+
+# ---------- Config / settings ----------
+
+emit_config_read() {
+	load_settings
+	URL="$(webui_url "$ADDR" "$PORT" 2>/dev/null || true)"
+	printf '{'
+	printf '"ok":true,'
+	json_field_string addr "$ADDR"
+	printf ','
+	json_field_string port "$PORT"
+	printf ','
+	json_field_string data_dir "$DATA_DIR"
+	printf ','
+	json_field_string webui_url "$URL"
+	printf ',"local_only":'
+	json_bool "$(is_loopback_host "$ADDR" && printf 1 || printf 0)"
+	printf ',"wildcard":'
+	json_bool "$(is_wildcard_host "$ADDR" && printf 1 || printf 0)"
+	printf '}\n'
+}
+
+emit_config_save() {
+	INPUT="$(cat)"
+	load_settings
+
+	ADDR_VALUE="$(input_value addr "$INPUT")"
+	PORT_VALUE="$(input_value port "$INPUT")"
+	DATA_VALUE="$(input_value data_dir "$INPUT")"
+	RESTART="$(input_bool restart "$INPUT")"
+
+	[ -n "$ADDR_VALUE" ] || ADDR_VALUE="$ADDR"
+	[ -n "$PORT_VALUE" ] || PORT_VALUE="$PORT"
+	[ -n "$DATA_VALUE" ] || DATA_VALUE="$DATA_DIR"
+
+	if ! valid_addr "$ADDR_VALUE"; then
+		json_error "invalid_addr" "addr must be a host, IPv4 address or IPv6 address"
+		return 1
+	fi
+	if ! valid_port "$PORT_VALUE"; then
+		json_error "invalid_port" "port must be an integer from 1 to 65535"
+		return 1
+	fi
+	if ! valid_data_dir "$DATA_VALUE"; then
+		json_error "invalid_data_dir" "data_dir must be /etc/openlist-rs or an absolute path under /var/lib, /mnt, /overlay, /srv or /opt"
+		return 1
+	fi
+
+	if ! command -v uci >/dev/null 2>&1; then
+		json_error "uci_unavailable" "uci command not found"
+		return 1
+	fi
+	uci -q set "$UCI_PACKAGE.$UCI_SECTION.addr=$ADDR_VALUE" || {
+		json_error "config_save_failed" "failed to set addr"
+		return 1
+	}
+	uci -q set "$UCI_PACKAGE.$UCI_SECTION.port=$PORT_VALUE" || {
+		json_error "config_save_failed" "failed to set port"
+		return 1
+	}
+	uci -q set "$UCI_PACKAGE.$UCI_SECTION.data_dir=$DATA_VALUE" || {
+		json_error "config_save_failed" "failed to set data_dir"
+		return 1
+	}
+	uci -q commit "$UCI_PACKAGE" >/dev/null 2>&1 || {
+		json_error "config_save_failed" "failed to commit openlist settings"
+		return 1
+	}
+
+	RESTART_STATUS="not_requested"
+	if [ "$RESTART" = "1" ]; then
+		INIT="$(init_script)"
+		if [ ! -x "$INIT" ]; then
+			json_error "service_unavailable" "configuration saved, but init script was not found"
+			return 1
+		fi
+		if "$INIT" restart >/dev/null 2>&1; then
+			RESTART_STATUS="requested"
+		else
+			json_error "service_restart_failed" "configuration saved, but service restart failed"
+			return 1
+		fi
+	fi
+
+	printf '{"ok":true,"restart":'
+	json_string "$RESTART_STATUS"
+	printf ',"message":'
+	json_string "configuration saved"
+	printf '}\n'
+}
+
+emit_settings_read() {
+	load_settings
+	PROXY_SET=0
+	MIRROR_SET=0
+	TOKEN_SET=0
+	[ -n "$DOWNLOAD_PROXY" ] && PROXY_SET=1
+	[ -n "$DOWNLOAD_MIRROR" ] && MIRROR_SET=1
+	[ -n "$GITHUB_TOKEN" ] && TOKEN_SET=1
+	printf '{'
+	printf '"ok":true,'
+	json_field_string core_repository "$CORE_REPOSITORY"
+	printf ','
+	json_field_string core_tag "$CORE_TAG"
+	printf ',"log_syslog":'
+	json_bool "$LOG_SYSLOG"
+	printf ','
+	json_field_string download_proxy "$DOWNLOAD_PROXY"
+	printf ','
+	json_field_string download_mirror "$DOWNLOAD_MIRROR"
+	printf ','
+	json_field_string github_token ''
+	printf ',"download_proxy_set":'
+	json_bool "$PROXY_SET"
+	printf ',"download_mirror_set":'
+	json_bool "$MIRROR_SET"
+	printf ',"github_token_set":'
+	json_bool "$TOKEN_SET"
+	printf '}\n'
+}
+
+emit_settings_save() {
+	INPUT="$(cat)"
+	if ! command -v uci >/dev/null 2>&1; then
+		json_error "uci_unavailable" "uci command not found"
+		return 1
+	fi
+	load_settings
+
+	REPO_VALUE="$(input_value core_repository "$INPUT")"
+	PROXY_VALUE="$(input_value download_proxy "$INPUT")"
+	MIRROR_VALUE="$(input_value download_mirror "$INPUT")"
+	TOKEN_VALUE="$(input_value github_token "$INPUT")"
+	LOG_VALUE="$LOG_SYSLOG"
+	if input_has_key log_syslog "$INPUT"; then
+		LOG_VALUE="$(input_value log_syslog "$INPUT")"
+	fi
+
+	[ -n "$REPO_VALUE" ] || REPO_VALUE="$CORE_REPOSITORY"
+	case "$REPO_VALUE" in
+		*/*) ;;
+		*) json_error "invalid_core_repository" "core_repository must use owner/repo format"; return 1 ;;
+	esac
+	if printf '%s' "$REPO_VALUE" | grep -q '[^A-Za-z0-9_.\/-]'; then
+		json_error "invalid_core_repository" "core_repository contains unsupported characters"
+		return 1
+	fi
+	if ! safe_single_line_value "$PROXY_VALUE" || ! safe_single_line_value "$MIRROR_VALUE" || ! safe_single_line_value "$TOKEN_VALUE"; then
+		json_error "invalid_settings" "settings values must be single-line strings"
+		return 1
+	fi
+	if [ -n "$MIRROR_VALUE" ]; then
+		case "$MIRROR_VALUE" in
+			http://*|https://*) ;;
+			*)
+				json_error "invalid_download_mirror" "download mirror must start with http:// or https://"
+				return 1
+				;;
+		esac
+		case "$MIRROR_VALUE" in
+			*/) ;;
+			*) MIRROR_VALUE="$MIRROR_VALUE/" ;;
+		esac
+	fi
+	case "$LOG_VALUE" in
+		0|1) ;;
+		*) json_error "invalid_log_syslog" "log_syslog must be 0 or 1"; return 1 ;;
+	esac
+
+	uci -q set "$UCI_PACKAGE.$UCI_SECTION.core_repository=$REPO_VALUE" || {
+		json_error "settings_save_failed" "failed to set core_repository"
+		return 1
+	}
+	uci -q set "$UCI_PACKAGE.$UCI_SECTION.log_syslog=$LOG_VALUE" || {
+		json_error "settings_save_failed" "failed to set log_syslog"
+		return 1
+	}
+
+	CLEAR_PROXY="$(input_bool clear_download_proxy "$INPUT")"
+	if [ "$CLEAR_PROXY" = "1" ]; then
+		uci -q delete "$UCI_PACKAGE.$UCI_SECTION.download_proxy" >/dev/null 2>&1 || true
+	elif [ -n "$PROXY_VALUE" ]; then
+		uci -q set "$UCI_PACKAGE.$UCI_SECTION.download_proxy=$PROXY_VALUE" || {
+			json_error "settings_save_failed" "failed to set download_proxy"
+			return 1
+		}
+	fi
+
+	CLEAR_MIRROR="$(input_bool clear_download_mirror "$INPUT")"
+	if [ "$CLEAR_MIRROR" = "1" ]; then
+		uci -q delete "$UCI_PACKAGE.$UCI_SECTION.download_mirror" >/dev/null 2>&1 || true
+	elif [ -n "$MIRROR_VALUE" ]; then
+		uci -q set "$UCI_PACKAGE.$UCI_SECTION.download_mirror=$MIRROR_VALUE" || {
+			json_error "settings_save_failed" "failed to set download_mirror"
+			return 1
+		}
+	fi
+
+	CLEAR_TOKEN="$(input_bool clear_github_token "$INPUT")"
+	if [ "$CLEAR_TOKEN" = "1" ]; then
+		uci -q delete "$UCI_PACKAGE.$UCI_SECTION.github_token" >/dev/null 2>&1 || true
+	elif [ -n "$TOKEN_VALUE" ]; then
+		uci -q set "$UCI_PACKAGE.$UCI_SECTION.github_token=$TOKEN_VALUE" || {
+			json_error "settings_save_failed" "failed to set github_token"
+			return 1
+		}
+	fi
+
+	uci -q commit "$UCI_PACKAGE" >/dev/null 2>&1 || {
+		json_error "settings_save_failed" "failed to commit openlist settings"
+		return 1
+	}
+	emit_settings_read
+}
+
+emit_log_lines_json() {
+	SOURCE="$1"
+	FILE="$2"
+	printf '{"ok":true,"source":'
+	json_string "$SOURCE"
+	printf ',"lines":['
+	SEP=""
+	while IFS= read -r LINE; do
+		printf '%s' "$SEP"
+		json_string "$LINE"
+		SEP=","
+	done < "$FILE"
+	printf ']}\n'
+}
+
+emit_logs_recent() {
+	INPUT="$(cat)"
+	LIMIT="$(input_value limit "$INPUT")"
+	[ -n "$LIMIT" ] || LIMIT=200
+	case "$LIMIT" in
+		''|*[!0-9]*) LIMIT=200 ;;
+	esac
+	[ "$LIMIT" -gt 2000 ] && LIMIT=2000
+	SCAN_LIMIT=$((LIMIT * 4))
+	[ "$SCAN_LIMIT" -lt 100 ] && SCAN_LIMIT=100
+	[ "$SCAN_LIMIT" -gt 2000 ] && SCAN_LIMIT=2000
+	TMP_FILE="$(mktemp "$TMP_ROOT/luci-openlist-logs.XXXXXX")"
+	: > "$TMP_FILE"
+	if command -v logread >/dev/null 2>&1; then
+		logread -l "$SCAN_LIMIT" 2>/dev/null | grep -F 'openlist-rs' | tail -n "$LIMIT" > "$TMP_FILE" 2>/dev/null || true
+	fi
+	emit_log_lines_json "logread" "$TMP_FILE"
+	rm -f "$TMP_FILE"
+}
+
+# ---------- Dispatcher ----------
+
+case "${1:-}" in
+	list)
+		printf '{'
+		printf '"status":{},'
+		printf '"core_install":{"tag":"string"},'
+		printf '"core_reinstall":{},'
+		printf '"core_upload_install":{"path":"string"},'
+		printf '"core_progress":{},'
+		printf '"core_remove":{"remove_data_dir":"boolean"},'
+		printf '"service_start":{},'
+		printf '"service_stop":{},'
+		printf '"service_restart":{},'
+		printf '"service_enable":{},'
+		printf '"service_disable":{},'
+		printf '"config_read":{},'
+		printf '"config_save":{"addr":"string","port":"string","data_dir":"string","restart":"boolean"},'
+		printf '"settings_read":{},'
+		printf '"settings_save":{"core_repository":"string","download_proxy":"string","download_mirror":"string","github_token":"string","clear_download_proxy":"boolean","clear_download_mirror":"boolean","clear_github_token":"boolean","log_syslog":"string"},'
+		printf '"logs_recent":{"limit":"number"}'
+		printf '}\n'
+		;;
+	call)
+		case "${2:-}" in
+			status) emit_status ;;
+			core_install) emit_core_install ;;
+			core_reinstall) emit_core_reinstall ;;
+			core_upload_install) emit_core_upload_install ;;
+			core_progress) emit_core_progress ;;
+			core_remove) emit_core_remove ;;
+			service_start) run_service start ;;
+			service_stop) run_service stop ;;
+			service_restart) run_service restart ;;
+			service_enable) run_service enable ;;
+			service_disable) run_service disable ;;
+			config_read) emit_config_read ;;
+			config_save) emit_config_save ;;
+			settings_read) emit_settings_read ;;
+			settings_save) emit_settings_save ;;
+			logs_recent) emit_logs_recent ;;
+			*) printf '{"ok":false,"error":"unknown method"}\n'; exit 1 ;;
+		esac
+		;;
+	*)
+		printf '{"ok":false,"error":"usage: luci.openlistrs list|call <method>"}\n'
+		exit 1
+		;;
+esac
