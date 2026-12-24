@@ -98,9 +98,14 @@ jobs:
         run: scripts/check.sh
 
       - name: Build LuCI packages
+        env:
+          OPENLIST_CORE_REPOSITORY: ${{ github.repository }}
+          OPENLIST_MAINTAINER: ${{ github.actor }}
         run: scripts/build-luci-package.sh 0.1.0 dist
 
       - name: LuCI integration checks
+        env:
+          OPENLIST_CORE_REPOSITORY: ${{ github.repository }}
         run: scripts/integration-check.sh
 
       - name: Upload LuCI packages
