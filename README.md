@@ -97,6 +97,19 @@ OpenWrt / ImmortalWrt 上 `/var` 是 `/tmp` 的符号链接（tmpfs），重启�
 
 启动后访问 `http://<addr>:<port>`（默认 http://0.0.0.0:5244，本机用 http://127.0.0.1:5244）。
 
+## WebDAV 服务端（只读）
+
+可用 WebDAV 客户端直接挂载本服务：
+
+- 地址：`http://<addr>:<port>/dav/`（注意末尾斜杠）
+- 用户名 / 密码：面板账号（与登录面板相同）
+- macOS 访达：前往 → 连接服务器 → 输入上述地址
+- Windows：映射网络驱动器 → 输入上述地址
+
+支持 `OPTIONS` / `PROPFIND`（Depth 0、1）/ `GET` / `HEAD`，因此可浏览、下载、在线打开；Range 断点续传可用。**当前为只读**：`PUT` / `MKCOL` / `DELETE` / `MOVE` / `COPY` / `LOCK` 等写方法返回 405，`Depth: infinity` 返回 403。
+
+安全提示：WebDAV 走 HTTP Basic 认证，明文 http 下密码会被编码而非加密传输，请仅在局域网使用，或在前面加 TLS 反向代理。
+
 ## 开发
 
 用 [just](https://github.com/casey/just#installation) 统一构建入口（前端产物在编译期嵌入二进制，故必须先构建前端）：

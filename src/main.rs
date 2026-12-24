@@ -5,12 +5,13 @@ mod compat;
 mod config;
 mod drivers;
 mod state;
+mod webdav_server;
 
 use clap::{Parser, Subcommand};
 use state::AppState;
 use std::io::{BufRead, Write};
 use axum::{
-    routing::{delete, get, patch, post},
+    routing::{any, delete, get, patch, post},
     Router,
 };
 
@@ -75,6 +76,10 @@ async fn main() {
         .route("/api/files", get(api::list_files))
         .route("/api/download", get(api::get_download))
         .route("/api/stream", get(api::stream_file))
+        .route(
+            "/api/stream/settings",
+            get(api::get_stream_settings).post(api::update_stream_settings),
+        )
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/auth/status", get(auth::auth_status))
@@ -107,6 +112,10 @@ async fn main() {
         )
         .route("/d/{*path}", get(compat::compat_down))
         .route("/p/{*path}", get(compat::compat_proxy))
+        // WebDAV 服务端（只读）：PROPFIND 等扩展方法由 handler 内部分派
+        .route("/dav", any(webdav_server::handler))
+        .route("/dav/", any(webdav_server::handler))
+        .route("/dav/{*path}", any(webdav_server::handler))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::auth_guard,

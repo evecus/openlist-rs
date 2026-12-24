@@ -844,6 +844,10 @@ pub struct Config {
     /// 面板登录密码（None/空 = 首次启动时随机生成并打印到终端）
     #[serde(default)]
     pub web_pass: Option<String>,
+    /// 流式代理的分段并发数（1-10，默认 4）。
+    /// 网盘 CDN 常对单连接限速，多段并发可叠加带宽；0/None 表示默认 4。
+    #[serde(default)]
+    pub stream_segments: Option<u8>,
 }
 
 /// 文件条目（驱动无关的统一模型）
@@ -975,6 +979,13 @@ impl Store {
             f(&mut acc.cred);
             let _ = self.save(&data);
         }
+    }
+
+    /// 更新流式代理分段并发数（1-10），加密持久化到数据库
+    pub fn update_stream_segments(&self, value: u8) -> std::io::Result<()> {
+        let mut data = self.data.lock().unwrap();
+        data.stream_segments = Some(value.clamp(1, 10));
+        self.save(&data)
     }
 
     /// 更新面板登录账号/密码（None 表示保持该项不变），加密持久化到数据库
